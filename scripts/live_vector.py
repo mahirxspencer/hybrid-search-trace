@@ -59,6 +59,41 @@ def clean_message(message: str) -> str:
     return " ".join(str(message).split())
 
 
+def embedding_line(vectors: np.ndarray) -> str:
+    return "embedding=" + ",".join(f"{float(value):.9g}" for value in vectors[0].tolist())
+
+
+def write_reply(ok: bool, payload: str) -> None:
+    body = "ok=1\n" + payload if ok else "ok=0\nerror=" + clean_message(payload)
+    sys.stdout.write(body)
+    if not body.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.write(".\n")
+    sys.stdout.flush()
+
+
+def serve(run, on_close=None) -> int:
+    """The line protocol for hybridd: one text per stdin line, one reply each.
+
+    `run(text)` returns `(vectors, table)`: the query embedding (shape (1,
+    dim)) and the tool's text. `on_close`, if given, runs when stdin ends.
+    """
+    try:
+        for raw in sys.stdin:
+            text = raw.rstrip("\r\n").strip()
+            try:
+                if not text:
+                    raise RuntimeError("the query text is empty")
+                vectors, table = run(text)
+                write_reply(True, embedding_line(vectors) + "\n" + table)
+            except Exception as exc:  # noqa: BLE001
+                write_reply(False, str(exc))
+    finally:
+        if on_close is not None:
+            on_close()
+    return 0
+
+
 class LiveVector:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -131,19 +166,6 @@ class LiveVector:
         return vectors, table
 
 
-def embedding_line(vectors: np.ndarray) -> str:
-    return "embedding=" + ",".join(f"{float(value):.9g}" for value in vectors[0].tolist())
-
-
-def write_reply(ok: bool, payload: str) -> None:
-    body = "ok=1\n" + payload if ok else "ok=0\nerror=" + clean_message(payload)
-    sys.stdout.write(body)
-    if not body.endswith("\n"):
-        sys.stdout.write("\n")
-    sys.stdout.write(".\n")
-    sys.stdout.flush()
-
-
 def main(argv) -> int:
     parser = argparse.ArgumentParser(
         description="Embed one typed query and run ivfpq_topk on it."
@@ -192,19 +214,7 @@ def main(argv) -> int:
         print("ready=0 " + clean_message(exc), flush=True)
         return 2
     print("ready=1", flush=True)
-    try:
-        for raw in sys.stdin:
-            text = raw.rstrip("\r\n").strip()
-            try:
-                if not text:
-                    raise RuntimeError("the query text is empty")
-                vectors, table = engine.run(text)
-                write_reply(True, embedding_line(vectors) + "\n" + table)
-            except Exception as exc:  # noqa: BLE001
-                write_reply(False, str(exc))
-    finally:
-        engine.close()
-    return 0
+    return serve(engine.run, engine.close)
 
 
 if __name__ == "__main__":

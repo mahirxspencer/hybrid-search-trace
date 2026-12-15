@@ -228,6 +228,7 @@
 "use strict";
 
 const state = { queries: [], trace: null, selected: null, bench: null, stats: null, rrfByDoc: null, live: false, liveError: "" };
+let viewToken = 0;  // bumped by each saved or live view; older replies are dropped
 const LIVE_IDLE = "Live search embeds your text and runs ivfpq_topk on it (about 1\u20132 s).";
 
 function el(tag, className, text) {
@@ -333,6 +334,7 @@ function renderQueryList() {
 }
 
 async function selectQuery(id) {
+  const token = ++viewToken;
   // Prefer the trace file make bench wrote; fall back to the live endpoint
   // when no file exists yet.
   let trace;
@@ -341,6 +343,7 @@ async function selectQuery(id) {
   } catch (error) {
     trace = await getJson("/api/trace?id=" + id + "&k=10");
   }
+  if (token !== viewToken) return;
   state.trace = trace;
   state.selected = null;
   state.rrfByDoc = new Map(trace.rrf.hits.map((hit) => [hit.doc, hit]));
@@ -520,12 +523,14 @@ async function runLive(text) {
     setLiveStatus("Live search is off: " + (state.liveError || "no helper"), "error");
     return;
   }
+  const token = ++viewToken;
   input.disabled = true;
   button.disabled = true;
   setLiveStatus("Searching live: embedding the text, running ivfpq_topk, BM25, RRF and exact re-rank\u2026", "busy");
   const started = performance.now();
   try {
     const trace = await getJson("/api/search?q=" + encodeURIComponent(query));
+    if (token !== viewToken) return;
     state.trace = trace;
     state.selected = null;
     state.rrfByDoc = new Map(trace.rrf.hits.map((hit) => [hit.doc, hit]));
@@ -539,7 +544,9 @@ async function runLive(text) {
       " holds " + exact + " of the " + trace.ground_truth.length + " exact vector top-" +
       trace.ground_truth.length + " ids.", "");
   } catch (error) {
-    setLiveStatus("Live search failed: " + error.message, "error");
+    if (token === viewToken) {
+      setLiveStatus("Live search failed: " + error.message, "error");
+    }
   } finally {
     input.disabled = false;
     button.disabled = false;

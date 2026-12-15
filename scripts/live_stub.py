@@ -9,6 +9,9 @@ with the engine's own writer, and runs the real ivfpq_topk tool on the fixture
 index. The server and the engine tool do the same work as with the real
 helper; only the embedding step is replaced.
 
+The protocol loop and reply format are not copied: serve() in
+scripts/live_vector.py runs them for both helpers.
+
 Protocol (same as scripts/live_vector.py --serve):
   stdout: ready=1 once, then per input line
             ok=1 / embedding=<384 floats> / <tool table> / .
@@ -25,6 +28,12 @@ import sys
 import tempfile
 
 import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import live_vector  # noqa: E402  (the shared protocol loop and line format)
 
 COLUMNS = "query\trank\tid\tadc_dist\texact_dist"
 DIM = 384
@@ -74,36 +83,24 @@ def main(argv) -> int:
             capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError("ivfpq_topk exited %d: %s" %
-                               (result.returncode, " ".join(result.stderr.split())))
-        if COLUMNS not in result.stdout.splitlines():
+                               (result.returncode,
+                                live_vector.clean_message(result.stderr) or "no message"))
+        lines = result.stdout.splitlines()
+        if COLUMNS not in lines:
             raise RuntimeError("ivfpq_topk did not print its column line")
+        if not lines[lines.index(COLUMNS) + 1:]:
+            raise RuntimeError("ivfpq_topk printed no rows")
         return vectors, result.stdout
 
     if not args.serve:
         _vectors, table = run(sys.stdin.read().strip())
         sys.stdout.write(table)
+        if not table.endswith("\n"):
+            sys.stdout.write("\n")
         return 0
 
     print("ready=1", flush=True)
-    try:
-        for raw in sys.stdin:
-            text = raw.strip()
-            try:
-                if not text:
-                    raise RuntimeError("the query text is empty")
-                vectors, table = run(text)
-                embedding = ",".join("%.9g" % float(v) for v in vectors[0].tolist())
-                body = "ok=1\nembedding=" + embedding + "\n" + table
-                if not body.endswith("\n"):
-                    body += "\n"
-                sys.stdout.write(body + ".\n")
-                sys.stdout.flush()
-            except Exception as exc:  # noqa: BLE001
-                sys.stdout.write("ok=0\nerror=" + " ".join(str(exc).split()) + "\n.\n")
-                sys.stdout.flush()
-    finally:
-        temp.cleanup()
-    return 0
+    return live_vector.serve(run, temp.cleanup)
 
 
 if __name__ == "__main__":

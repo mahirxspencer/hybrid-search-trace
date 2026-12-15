@@ -136,6 +136,15 @@ deterministic: a live query with the text of saved query 0 reproduces
 vector list, fused order, re-ranked order and final ids as
 `traces/q0000.json`.
 
+The server accepts at most 400 bytes of UTF-8 text per live query. It replaces
+control characters with spaces, collapses spaces, cuts the text on a code
+point boundary at 400 bytes, and answers 400 for text that is not valid UTF-8
+or has a bad `%` escape. One helper serves one live query at a time. A live
+query that gets no reply from the helper within 30 s answers 502 and kills the
+helper; if the helper exits, the next request starts it again. When the helper
+is not available at all, `/api/stats` reports `live: false` with `live_error`
+and `/api/search` answers 503.
+
 ## The trace
 
 `make bench` writes `traces/q0000.json` … `traces/q0199.json` and
@@ -172,7 +181,7 @@ The search box at the top of the sidebar calls `/api/search?q=TEXT` and shows
 the live trace in the same columns, with the wall time and how many exact
 top-10 ids the final list holds. If the helper cannot start (for example
 `data/model` is missing), the server still serves the saved queries, reports
-`live.enabled=0` with the reason, and the page disables the box. `--no-live`
+`live: false` with the reason in `live_error`, and the page disables the box. `--no-live`
 turns the helper off; the load test uses it so it measures the saved-query
 path only.
 
@@ -231,17 +240,19 @@ server's `VmHWM` and includes the 230 MB embeddings. The run uses `--no-live`.
 The p99 is one run and moves between runs: across runs on this machine it was
 17.4, 18.0 and 29.0 ms.
 
-A live query (`/api/search?q=...`) took 1.1 to 1.8 s of wall time once the
-server was warm, and 4.1 s for the first live query after start. The tool's
-own search loop is 0.3 to 1.0 ms (`engine.total_ms` in the
-trace); most of the wall time is the helper embedding the text (about 16 ms)
-and each `ivfpq_topk` process starting (about 1 s warm: it loads the 17.7 MB
-packed index and the vector set), plus this project's BM25, RRF, exact
-re-rank and exact top-10 scan over 150,000 rows. The helper's own model load
-happens once when the server starts (about 1 s). For example, the typed query
-`who invented the telephone` put Antonio Meucci, Alexander Graham Bell and
-Oriental Telephone Company first, with 7 of the 10 exact vector top-10 ids in
-the final top 10.
+A live query (`/api/search?q=...`) took 1.1 to 1.8 s of wall time in most timed
+runs once the server was warm, and 4.1 s for the first live query after start.
+Some warm runs took 3.1 to 3.4 s on a busy host, and the first query after the
+helper was killed took 2.9 to 4.2 s because a new helper loads the model. The
+tool's own search loop is 0.3 to 1.0 ms (`engine.total_ms` in the trace); most
+of the wall time is the helper: embedding the text takes about 16 ms, and each
+`ivfpq_topk` process start takes about 1 s warm (2.0 s cold) because it reads
+the 17.7 MB packed index and the vector set. The helper loads the model once
+when the server starts (about 1 s to ready). The server's own part is BM25,
+RRF, the exact re-rank and the exact top-10 scan over 150,000 rows. For
+example, the typed query `who invented the telephone` put Antonio Meucci,
+Alexander Graham Bell and Oriental Telephone Company first, with 7 of the 10
+exact vector top-10 ids in the final top 10.
 
 The data build, measured steps from the logs and the manifest (no download):
 
@@ -306,8 +317,15 @@ trains a 32-list index, runs `ivfpq_topk` on it, and then:
   384-dimension word hash and then runs the real `ivfpq_topk` on the fixture:
   the live trace's BM25 list, RRF order, both terms, re-rank, exact top-10,
   engine block and fresh tool rows must match an independent recomputation,
-  `k=3` must cut `final` only, and a missing or empty `q`, a bad `%` escape
-  and `k` out of range must answer 400;
+  `k=3` must cut `final` only, a missing or empty `q`, a bad `%` escape and
+  `k` out of range must answer 400, invalid UTF-8 must answer 400, and a
+  401-byte query (`é` after 399 `a`s) must answer 200 with the text cut to
+  399 `a`s;
+- kills the live helper and requires the next `/api/search` to answer 200 with
+  the same `final` ids and `/api/stats` to report live search on; starts a
+  second server with `--no-live` and requires the saved trace to answer 200,
+  `/api/stats` to report `live: false` with the reason, and `/api/search` to
+  answer 503;
 - runs `ivfpq_topk --k 100 --nprobe 8` again on 3 queries and requires 300
   rows, ascending (ADC, id), exact distances against numpy, and the same rows
   as the saved file.
@@ -325,7 +343,8 @@ claim. The real numbers are in `bench/bench.json` and `bench/load.json`.
   one query at a time because there is one helper, and the server scans all
   150,000 embeddings for that query's exact top-10. Live queries are not saved.
 - Live search needs `data/model` and `data/index.ivfpq`; without them the server
-  starts with `live.enabled=0` and the viewer disables the search box.
+  starts with `live: false` (the reason is in `live_error`) and the viewer
+  disables the search box.
 - BM25 is a resident posting-list index; it is not compressed and does not
   evict. The 230 MB embeddings are resident for the exact distances.
 - Recall@10 is measured against the exact vector top-10, so BM25, RRF and the

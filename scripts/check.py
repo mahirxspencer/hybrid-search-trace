@@ -19,8 +19,9 @@ and the saved tool output, and does not trust the C++ side:
     with the benchmark's file, and 40 concurrent requests;
   - the live path: /api/search through the offline helper scripts/live_stub.py,
     where the trace's BM25, RRF, re-rank, exact top-10 and fresh ivfpq_topk
-    rows are recomputed from the same deterministic embedding, plus its k=3
-    and bad-request answers;
+    rows are recomputed from the same deterministic embedding, plus its k=3,
+    bad-request, invalid UTF-8 and 400-byte boundary answers, a killed helper
+    restarted by the next request, and a second server with --no-live;
   - ivfpq_topk: run again on 3 queries, 300 rows, ascending (ADC, id), exact
     distances against numpy, and the same rows as the saved file.
 
@@ -41,6 +42,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,6 +151,33 @@ def http_error_status(port, path):
         return http_get(port, path)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+
+
+def start_server(base_args, extra_args):
+    """Starts the server with `--port 0`; returns (process, port)."""
+    proc = subprocess.Popen(base_args + extra_args, cwd=ROOT, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    port = None
+    for line in proc.stdout:
+        if line.startswith("server.port="):
+            port = int(line.split("=", 1)[1])
+        if line.startswith("server.ready="):
+            break
+    if port is None:
+        proc.kill()
+        fail(f"the server did not report a port: {proc.stderr.read()}")
+    return proc, port
+
+
+def stop_server(proc) -> None:
+    proc.send_signal(signal.SIGTERM)
+    try:
+        code = proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        fail("the server did not stop on SIGTERM")
+    if code != 0:
+        fail(f"the server exited with {code}")
 
 
 def git_head(repo: str) -> str:
@@ -527,27 +556,20 @@ def main(argv) -> int:
         fail(f"vector qps {vector_qps} does not match queries / topk.total_ms ({expected_qps})")
 
     # --- the server ---------------------------------------------------------
-    server = subprocess.Popen(
-        [args.server,
-         "--docs", os.path.join(data, "docs.tsv"),
-         "--queries", os.path.join(data, "queries.tsv"),
-         "--embeddings", os.path.join(data, "embeddings.npy"),
-         "--query-embeddings", os.path.join(data, "query_embeddings.npy"),
-         "--vector-topk", os.path.join(data, "vector_top100.tsv"),
-         "--groundtruth", os.path.join(data, "groundtruth.tsv"),
-         "--traces", trace_dir,
-         "--live-script", os.path.join(ROOT, "scripts", "live_stub.py"),
-         "--port", "0", "--threads", "4"],
-        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    port = None
+    server_base = [
+        args.server,
+        "--docs", os.path.join(data, "docs.tsv"),
+        "--queries", os.path.join(data, "queries.tsv"),
+        "--embeddings", os.path.join(data, "embeddings.npy"),
+        "--query-embeddings", os.path.join(data, "query_embeddings.npy"),
+        "--vector-topk", os.path.join(data, "vector_top100.tsv"),
+        "--groundtruth", os.path.join(data, "groundtruth.tsv"),
+        "--traces", trace_dir,
+        "--port", "0", "--threads", "4",
+    ]
+    server, port = start_server(
+        server_base, ["--live-script", os.path.join(ROOT, "scripts", "live_stub.py")])
     try:
-        for line in server.stdout:
-            if line.startswith("server.port="):
-                port = int(line.split("=", 1)[1])
-            if line.startswith("server.ready="):
-                break
-        if port is None:
-            fail(f"the server did not report a port: {server.stderr.read()}")
         status, body = http_get(port, "/healthz")
         if status != 200 or body.strip() != b"ok":
             fail("healthz did not answer ok")
@@ -746,17 +768,65 @@ def main(argv) -> int:
             code, payload = http_error_status(port, path)
             if code != 400 or b'"error"' not in payload:
                 fail(f"{path} answered {code}, expected 400 with an error message")
+
+        # The 400-byte cap cuts on a code point boundary; bad UTF-8 is 400.
+        long_text = "a" * 399 + "\u00e9"
+        status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(long_text))
+        if status != 200 or json.loads(body)["query"]["text"] != "a" * 399:
+            fail("api/search did not cut a 401-byte query at the 400-byte UTF-8 boundary")
+        for path in ("/api/search?q=%FF%FE", "/api/search?q=%C3",
+                     "/api/search?q=%C0%AF", "/api/search?q=%ED%A0%80"):
+            code, payload = http_error_status(port, path)
+            if code != 400 or b"UTF-8" not in payload:
+                fail(f"{path} answered {code}, expected 400 for invalid UTF-8")
         print("server: live typed query matched BM25, RRF, re-rank, exact top-10 and "
-              "the fresh tool rows; bad live requests answered 400")
-    finally:
-        server.send_signal(signal.SIGTERM)
+              "the fresh tool rows; bad requests answered 400; 401 bytes cut to 399; "
+              "invalid UTF-8 answered 400")
+
+        # A helper that dies is started again by the next live request.
+        # The helper is a child of the thread that forked it, so read the
+        # children of every task of the server.
+        task_dir = f"/proc/{server.pid}/task"
         try:
-            code = server.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            server.kill()
-            fail("the server did not stop on SIGTERM")
-        if code != 0:
-            fail(f"the server exited with {code}")
+            children = []
+            for task in os.listdir(task_dir):
+                with open(f"{task_dir}/{task}/children", encoding="utf-8") as handle:
+                    children.extend(handle.read().split())
+        except OSError:
+            children = []
+        if len(children) != 1:
+            fail(f"expected one live helper child, found {children!r}")
+        os.kill(int(children[0]), signal.SIGKILL)
+        time.sleep(0.3)
+        status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(live_text))
+        if status != 200:
+            fail(f"api/search after the helper was killed answered {status}: {body[:200]!r}")
+        again = json.loads(body)
+        if again["final"] != live["final"] or again["query"]["text"] != live_text:
+            fail("api/search after the helper was killed differs from the first live trace")
+        status, body = http_get(port, "/api/stats")
+        if json.loads(body).get("live") is not True:
+            fail("api/stats reports live search off after the helper restarted")
+        print("server: a killed live helper was started again by the next request")
+    finally:
+        stop_server(server)
+
+    # A second server with --no-live: saved traces work, live search is 503.
+    off_server, off_port = start_server(server_base, ["--no-live"])
+    try:
+        status, body = http_get(off_port, "/api/trace?id=0&k=10")
+        if status != 200 or body != file_bytes:
+            fail("--no-live server did not serve the same saved trace")
+        status, body = http_get(off_port, "/api/stats")
+        off_stats = json.loads(body)
+        if off_stats.get("live") is not False or "no-live" not in off_stats.get("live_error", ""):
+            fail("--no-live server reports live or live_error wrongly")
+        code, payload = http_error_status(off_port, "/api/search?q=abc")
+        if code != 503 or b'"error"' not in payload:
+            fail(f"--no-live /api/search answered {code}, expected 503 with an error message")
+        print("server: --no-live serves saved traces and answers 503 for live search")
+    finally:
+        stop_server(off_server)
 
     # --- ivfpq_topk itself, re-run on 3 queries -----------------------------
     result = subprocess.run(

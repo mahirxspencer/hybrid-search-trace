@@ -228,19 +228,48 @@ bool read_text(const std::string& path, std::string* out) {
 constexpr uint32_t kLiveTruthK = 10;
 constexpr size_t kMaxLiveQueryBytes = 400;
 
-// One helper child process, started with the server and shared by the worker
-// threads under `mutex`. Protocol (one query text per line on stdin):
+// One helper child process, shared by the worker threads. One exchange at a
+// time is serialized by `io_mutex`; `enabled`, `can_restart` and `error` are
+// guarded by `status_mutex` and never held across helper I/O, so /api/stats
+// answers while a live query runs. Protocol (one query text per line):
 //   stdout: ready=1 once (or ready=0 <reason>), then per text
 //             ok=1 / embedding=<dim floats> / <tool key block and TSV> / .
 //           or ok=0 / error=<message> / .
+// A helper that exits is started again on the next live request; a helper
+// that does not answer within kLiveTimeoutSeconds is killed.
+constexpr double kLiveTimeoutSeconds = 30.0;
+
 struct LiveClient {
-  std::mutex mutex;
+  std::mutex io_mutex;      // serializes helper exchanges and restarts
+  std::mutex status_mutex;  // guards enabled, can_restart, error
+  std::vector<std::string> argv;  // helper command, kept for a restart
   pid_t pid = -1;
   int to_child = -1;
-  std::FILE* from_child = nullptr;
+  int from_child = -1;
   bool enabled = false;
+  bool can_restart = false;
   std::string error;
 };
+
+void set_live_status(LiveClient* live, bool enabled, const std::string& error) {
+  std::lock_guard<std::mutex> lock(live->status_mutex);
+  live->enabled = enabled;
+  live->error = error;
+  if (enabled) {
+    live->can_restart = true;
+  }
+}
+
+// True when a live request can be tried now: the helper is running, or it ran
+// before and can be started again. Otherwise `error` says why not.
+bool live_available(LiveClient* live, std::string* error) {
+  std::lock_guard<std::mutex> lock(live->status_mutex);
+  if (live->enabled || live->can_restart) {
+    return true;
+  }
+  *error = live->error.empty() ? "live search is off" : live->error;
+  return false;
+}
 
 std::string one_line(const std::string& text) {
   std::string out = text;
@@ -305,61 +334,121 @@ bool write_all_fd(int fd, const char* data, size_t size) {
   return true;
 }
 
-// Closes the helper's stdin, which ends its loop; if it is still alive after
-// two seconds, sends SIGTERM, then reaps it.
-void stop_live(LiveClient* live) {
+// Reads one line from the helper's pipe before `deadline_ns`. Returns 1 for a
+// line, 0 on timeout, -1 on end of file or error.
+int read_line(int fd, uint64_t deadline_ns, std::string* buffer, std::string* line) {
+  for (;;) {
+    const size_t newline = buffer->find('\n');
+    if (newline != std::string::npos) {
+      *line = buffer->substr(0, newline);
+      buffer->erase(0, newline + 1);
+      if (!line->empty() && line->back() == '\r') {
+        line->pop_back();
+      }
+      return 1;
+    }
+    const uint64_t now = now_ns();
+    if (now >= deadline_ns) {
+      return 0;
+    }
+    const uint64_t left_ms = (deadline_ns - now + 999999ull) / 1000000ull;
+    struct pollfd pfd{fd, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, left_ms > 2000 ? 2000 : static_cast<int>(left_ms));
+    if (ready == 0) {
+      continue;
+    }
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    char chunk[4096];
+    const ssize_t got = ::read(fd, chunk, sizeof(chunk));
+    if (got < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
+    if (got == 0) {
+      return -1;
+    }
+    buffer->append(chunk, static_cast<size_t>(got));
+    if (buffer->size() > 4u * 1024 * 1024) {
+      return -1;
+    }
+  }
+}
+
+void close_helper_fds(LiveClient* live) {
   if (live->to_child >= 0) {
     ::close(live->to_child);
     live->to_child = -1;
   }
-  if (live->pid > 0) {
-    int status = 0;
-    bool reaped = false;
+  if (live->from_child >= 0) {
+    ::close(live->from_child);
+    live->from_child = -1;
+  }
+}
+
+// Reaps the child. With `force` the child is killed first; otherwise its
+// stdin is already closed and it gets two seconds to leave, then SIGTERM.
+void reap_helper(LiveClient* live, bool force) {
+  if (live->pid <= 0) {
+    live->pid = -1;
+    return;
+  }
+  int status = 0;
+  if (!force) {
     for (int attempt = 0; attempt < 100; ++attempt) {
       const pid_t got = ::waitpid(live->pid, &status, WNOHANG);
       if (got == live->pid || (got < 0 && errno != EINTR)) {
-        reaped = true;
-        break;
+        live->pid = -1;
+        return;
       }
       ::usleep(20000);
     }
-    if (!reaped) {
-      ::kill(live->pid, SIGTERM);
-      while (::waitpid(live->pid, &status, 0) < 0 && errno == EINTR) {
-      }
-    }
+    ::kill(live->pid, SIGTERM);
+  } else {
+    ::kill(live->pid, SIGKILL);
+  }
+  while (::waitpid(live->pid, &status, 0) < 0 && errno == EINTR) {
   }
   live->pid = -1;
-  if (live->from_child != nullptr) {
-    std::fclose(live->from_child);
-    live->from_child = nullptr;
-  }
+}
+
+// Ends a helper that still speaks the protocol: closing its stdin ends its
+// input loop.
+void stop_helper(LiveClient* live) {
+  close_helper_fds(live);
+  reap_helper(live, false);
+}
+
+// Ends a helper that stopped answering.
+void abort_helper(LiveClient* live) {
+  close_helper_fds(live);
+  reap_helper(live, true);
+}
+
+void shutdown_live(LiveClient* live) {
+  std::lock_guard<std::mutex> io_lock(live->io_mutex);
+  close_helper_fds(live);
+  reap_helper(live, false);
+  std::lock_guard<std::mutex> status_lock(live->status_mutex);
   live->enabled = false;
 }
 
-// Forks and execs the helper with the index paths recorded in the tool table,
-// then waits for its one readiness line. Any failure leaves live->error set
-// and live->enabled false; the server still serves saved queries.
-void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
-  const std::string& index_path = index.tool_value("index.path");
-  const std::string& vectors_path = index.tool_value("vectors.path");
-  if (index_path.empty() || vectors_path.empty()) {
-    live->error = "the saved tool table has no index.path or vectors.path";
-    return;
+// Forks and execs the stored helper command and waits for its readiness line.
+// On failure everything is closed and reaped and `error` says what happened.
+bool spawn_helper(LiveClient* live, std::string* error) {
+  if (live->argv.empty()) {
+    *error = "the live helper command is empty";
+    return false;
   }
-  std::vector<std::string> argv_text = {
-      args.live_python, args.live_script, "--serve",
-      "--tool", index.tool_path(),
-      "--engine-repo", index.engine_repo(),
-      "--index", index_path,
-      "--vectors", vectors_path,
-      "--model-dir", args.live_model,
-      "--k", std::to_string(index.tool_k()),
-      "--nprobe", std::to_string(index.nprobe()),
-  };
   std::vector<char*> argv;
-  argv.reserve(argv_text.size() + 1);
-  for (std::string& text : argv_text) {
+  argv.reserve(live->argv.size() + 1);
+  for (std::string& text : live->argv) {
     argv.push_back(text.data());
   }
   argv.push_back(nullptr);
@@ -367,21 +456,25 @@ void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
   int input[2] = {-1, -1};
   int output[2] = {-1, -1};
   if (::pipe(input) != 0 || ::pipe(output) != 0) {
-    live->error = std::string("cannot create pipes: ") + std::strerror(errno);
+    *error = std::string("cannot create pipes: ") + std::strerror(errno);
     if (input[0] >= 0) {
       ::close(input[0]);
       ::close(input[1]);
     }
-    return;
+    if (output[0] >= 0) {
+      ::close(output[0]);
+      ::close(output[1]);
+    }
+    return false;
   }
   const pid_t pid = ::fork();
   if (pid < 0) {
-    live->error = std::string("cannot fork: ") + std::strerror(errno);
+    *error = std::string("cannot fork: ") + std::strerror(errno);
     ::close(input[0]);
     ::close(input[1]);
     ::close(output[0]);
     ::close(output[1]);
-    return;
+    return false;
   }
   if (pid == 0) {
     ::dup2(input[0], STDIN_FILENO);
@@ -398,81 +491,96 @@ void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
   ::close(output[1]);
   live->pid = pid;
   live->to_child = input[1];
-  live->from_child = ::fdopen(output[0], "r");
-  if (live->from_child == nullptr) {
-    ::close(output[0]);
-    live->error = "cannot open the helper output";
-    stop_live(live);
-    return;
+  live->from_child = output[0];
+
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(kLiveTimeoutSeconds * 1e9);
+  std::string buffer;
+  std::string first;
+  const int got = read_line(live->from_child, deadline, &buffer, &first);
+  if (got == 1 && first == "ready=1") {
+    return true;
   }
-  char* line = nullptr;
-  size_t capacity = 0;
-  const ssize_t length = ::getline(&line, &capacity, live->from_child);
-  std::string first = length > 0 ? std::string(line, static_cast<size_t>(length)) : std::string();
-  std::free(line);
-  while (!first.empty() && (first.back() == '\n' || first.back() == '\r')) {
-    first.pop_back();
-  }
-  if (first == "ready=1") {
-    live->enabled = true;
-    live->error.clear();
-    return;
-  }
-  if (first.compare(0, 8, "ready=0 ") == 0) {
-    live->error = first.substr(8);
+  if (got == 0) {
+    *error = "the live helper did not become ready in time";
+  } else if (first.compare(0, 8, "ready=0 ") == 0) {
+    *error = first.substr(8);
   } else if (first.rfind("ready=0", 0) == 0) {
-    live->error = "the live helper could not start";
+    *error = "the live helper could not start";
+  } else if (got < 0) {
+    *error = "the live helper exited before it was ready (check --live-python and "
+             "--live-script)";
   } else {
-    live->error = "the live helper did not start (check --live-python and --live-script)";
+    *error = "unexpected greeting from the live helper";
   }
-  stop_live(live);
+  abort_helper(live);
+  return false;
 }
 
-// Sends one text to the helper and reads its reply up to the "." line. The
-// caller's text is already normalised (one line, no control characters).
-bool live_request(LiveClient* live, const std::string& text, std::string* payload,
-                  std::string* error) {
-  std::lock_guard<std::mutex> lock(live->mutex);
-  if (!live->enabled) {
-    *error = live->error.empty() ? "live search is off" : live->error;
-    return false;
+// Builds the helper command from the index's recorded tool paths and starts
+// it. A failure turns live search off and keeps `live->error` for the log,
+// /api/stats and /api/search; the server still serves saved queries.
+void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
+  const std::string& index_path = index.tool_value("index.path");
+  const std::string& vectors_path = index.tool_value("vectors.path");
+  if (index_path.empty() || vectors_path.empty()) {
+    set_live_status(live, false, "the saved tool table has no index.path or vectors.path");
+    return;
   }
+  live->argv = {
+      args.live_python, args.live_script, "--serve",
+      "--tool", index.tool_path(),
+      "--engine-repo", index.engine_repo(),
+      "--index", index_path,
+      "--vectors", vectors_path,
+      "--model-dir", args.live_model,
+      "--k", std::to_string(index.tool_k()),
+      "--nprobe", std::to_string(index.nprobe()),
+  };
+  std::lock_guard<std::mutex> io_lock(live->io_mutex);
+  std::string error;
+  if (!spawn_helper(live, &error)) {
+    set_live_status(live, false, error);
+    return;
+  }
+  set_live_status(live, true, "");
+}
+
+constexpr int kExchangeOk = 0;
+constexpr int kExchangeRefused = 1;  // the helper answered ok=0
+constexpr int kExchangeTimeout = 2;
+constexpr int kExchangeDead = 3;     // the helper's pipe closed
+
+// One exchange with the running helper: sends the text, reads lines up to the
+// "." line, and splits the ok=1 payload or the ok=0 error message.
+int exchange(LiveClient* live, const std::string& text, std::string* payload,
+             std::string* error) {
   const std::string line = text + "\n";
   if (!write_all_fd(live->to_child, line.data(), line.size())) {
-    live->enabled = false;
-    live->error = "the live helper closed its input";
-    *error = live->error;
-    return false;
+    return kExchangeDead;
   }
+  const uint64_t deadline = now_ns() + static_cast<uint64_t>(kLiveTimeoutSeconds * 1e9);
+  std::string buffer;
   std::string reply;
-  char* buffer = nullptr;
-  size_t capacity = 0;
-  ssize_t length = 0;
-  bool saw_end = false;
-  while ((length = ::getline(&buffer, &capacity, live->from_child)) != -1) {
-    std::string row(buffer, static_cast<size_t>(length));
-    while (!row.empty() && (row.back() == '\n' || row.back() == '\r')) {
-      row.pop_back();
+  for (;;) {
+    std::string row;
+    const int got = read_line(live->from_child, deadline, &buffer, &row);
+    if (got == 0) {
+      return kExchangeTimeout;
+    }
+    if (got < 0) {
+      return kExchangeDead;
     }
     if (row == ".") {
-      saw_end = true;
       break;
     }
     reply += row;
     reply += '\n';
   }
-  std::free(buffer);
-  if (!saw_end) {
-    live->enabled = false;
-    live->error = "the live helper exited";
-    *error = live->error;
-    return false;
-  }
   const size_t first_end = reply.find('\n');
   const std::string head = first_end == std::string::npos ? reply : reply.substr(0, first_end);
   if (head == "ok=1") {
     *payload = first_end == std::string::npos ? std::string() : reply.substr(first_end + 1);
-    return true;
+    return kExchangeOk;
   }
   if (head == "ok=0") {
     std::string message = first_end == std::string::npos ? std::string()
@@ -484,9 +592,67 @@ bool live_request(LiveClient* live, const std::string& text, std::string* payloa
       message = message.substr(6);
     }
     *error = message.empty() ? "the live helper failed" : message;
-    return false;
+    return kExchangeRefused;
   }
   *error = "malformed reply from the live helper";
+  return kExchangeRefused;
+}
+
+// Sends one normalised text to the helper and waits (up to
+// kLiveTimeoutSeconds) for its reply. A helper that exited is replaced and
+// the text is tried once more; a helper that times out is killed and the next
+// request starts a new one.
+bool live_request(LiveClient* live, const std::string& text, std::string* payload,
+                  std::string* error) {
+  std::lock_guard<std::mutex> io_lock(live->io_mutex);
+  std::string status_error;
+  if (!live_available(live, &status_error)) {
+    *error = status_error;
+    return false;
+  }
+  bool running = false;
+  {
+    std::lock_guard<std::mutex> lock(live->status_mutex);
+    running = live->enabled;
+  }
+  if (!running) {
+    std::string spawn_error;
+    if (!spawn_helper(live, &spawn_error)) {
+      set_live_status(live, false, spawn_error);
+      *error = "the live helper could not restart: " + spawn_error;
+      return false;
+    }
+    set_live_status(live, true, "");
+  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const int outcome = exchange(live, text, payload, error);
+    if (outcome == kExchangeOk) {
+      set_live_status(live, true, "");
+      return true;
+    }
+    if (outcome == kExchangeRefused) {
+      set_live_status(live, true, "");
+      return false;
+    }
+    if (outcome == kExchangeTimeout) {
+      abort_helper(live);
+      set_live_status(live, false, "the live helper timed out");
+      *error = "the live helper timed out";
+      return false;
+    }
+    // Dead pipe: the helper exited or closed its streams. Restart it once.
+    stop_helper(live);
+    std::string spawn_error;
+    if (!spawn_helper(live, &spawn_error)) {
+      set_live_status(live, false, "the live helper exited; restart failed: " + spawn_error);
+      *error = "the live helper exited and could not restart: " + spawn_error;
+      return false;
+    }
+    set_live_status(live, true, "");
+  }
+  stop_helper(live);
+  set_live_status(live, false, "the live helper exited");
+  *error = "the live helper exited";
   return false;
 }
 
@@ -705,33 +871,87 @@ bool url_decode(const std::string& in, std::string* out) {
   return true;
 }
 
+// Reads one UTF-8 code point at *i into `length` bytes. Rejects bad
+// continuation bytes, overlong forms, surrogates, values above U+10FFFF and
+// truncated sequences.
+bool utf8_next(const std::string& text, size_t* i, size_t* length) {
+  const unsigned char c = static_cast<unsigned char>(text[*i]);
+  if (c < 0x80) {
+    *length = 1;
+    return true;
+  }
+  size_t need = 0;
+  unsigned int code = 0;
+  if (c >= 0xC2 && c <= 0xDF) {
+    need = 2;
+    code = c & 0x1Fu;
+  } else if (c >= 0xE0 && c <= 0xEF) {
+    need = 3;
+    code = c & 0x0Fu;
+  } else if (c >= 0xF0 && c <= 0xF4) {
+    need = 4;
+    code = c & 0x07u;
+  } else {
+    return false;
+  }
+  if (*i + need > text.size()) {
+    return false;
+  }
+  for (size_t k = 1; k < need; ++k) {
+    const unsigned char next = static_cast<unsigned char>(text[*i + k]);
+    if ((next & 0xC0u) != 0x80u) {
+      return false;
+    }
+    code = (code << 6) | (next & 0x3Fu);
+  }
+  if ((need == 3 && code < 0x800u) || (need == 4 && code < 0x10000u) ||
+      code > 0x10FFFFu || (code >= 0xD800u && code <= 0xDFFFu)) {
+    return false;
+  }
+  *length = need;
+  return true;
+}
+
 // One line, no control characters, single spaces, at most kMaxLiveQueryBytes
-// bytes, cut on a UTF-8 boundary.
-void normalize_query(std::string* text) {
+// bytes cut on a code point boundary. Returns false for invalid UTF-8; the
+// caller answers 400 and never sends such text to the helper.
+bool normalize_query(std::string* text) {
   std::string clean;
   clean.reserve(text->size());
   bool pending_space = false;
-  for (unsigned char c : *text) {
-    if (c < 0x20 || c == 0x7f) {
+  size_t i = 0;
+  while (i < text->size()) {
+    size_t length = 0;
+    if (!utf8_next(*text, &i, &length)) {
+      return false;
+    }
+    unsigned char c = static_cast<unsigned char>((*text)[i]);
+    if (length == 1 && (c < 0x20 || c == 0x7f)) {
       c = ' ';
     }
-    if (c == ' ') {
+    if (length == 1 && c == ' ') {
       pending_space = !clean.empty();
+      i += length;
       continue;
     }
     if (pending_space) {
+      if (clean.size() + 1 > kMaxLiveQueryBytes) {
+        break;
+      }
       clean.push_back(' ');
       pending_space = false;
     }
-    clean.push_back(static_cast<char>(c));
-  }
-  if (clean.size() > kMaxLiveQueryBytes) {
-    clean.resize(kMaxLiveQueryBytes);
-    while (!clean.empty() && (static_cast<unsigned char>(clean.back()) & 0xC0) == 0x80) {
-      clean.pop_back();
+    if (clean.size() + length > kMaxLiveQueryBytes) {
+      break;
     }
+    clean.append(*text, i, length);
+    i += length;
+  }
+  while (!clean.empty() && clean.back() == ' ') {
+    clean.pop_back();
   }
   *text = std::move(clean);
+  return true;
 }
 
 struct Server {
@@ -846,11 +1066,12 @@ std::string stats_json(Server& server) {
   bool live_ready = false;
   std::string live_error;
   if (server.live != nullptr) {
-    std::lock_guard<std::mutex> lock(server.live->mutex);
-    live_ready = server.live->enabled;
-    live_error = server.live->error;
+    live_ready = live_available(server.live, &live_error);
+    if (live_ready) {
+      live_error.clear();
+    }
   } else {
-    live_error = "live search is off (--no-live)";
+    live_error = "disabled by --no-live";
   }
   json.key("live");
   json.boolean(live_ready);
@@ -965,22 +1186,22 @@ void serve_connection(Server& server, HybridIndex::Worker& worker, int fd) {
       uint32_t k = server.config.k;
       std::string text;
       const bool decoded = url_decode(q_text, &text);
-      if (decoded) {
-        normalize_query(&text);
-      }
+      const bool valid_text = decoded && normalize_query(&text);
       bool live_ready = false;
       std::string live_error_text;
       if (server.live != nullptr) {
-        std::lock_guard<std::mutex> lock(server.live->mutex);
-        live_ready = server.live->enabled;
-        live_error_text = server.live->error;
+        live_ready = live_available(server.live, &live_error_text);
       } else {
-        live_error_text = "live search is off (--no-live)";
+        live_error_text = "disabled by --no-live";
       }
       if (!decoded) {
         status = 400;
         reason = "Bad Request";
         body = error_json("q is not valid URL encoding");
+      } else if (!valid_text) {
+        status = 400;
+        reason = "Bad Request";
+        body = error_json("q is not valid UTF-8");
       } else if (text.empty()) {
         status = 400;
         reason = "Bad Request";
@@ -1158,7 +1379,7 @@ int main(int argc, char** argv) {
   // child inherits no server descriptors. A failure only turns live search off.
   LiveClient live;
   if (args.no_live) {
-    live.error = "live search is off (--no-live)";
+    set_live_status(&live, false, "disabled by --no-live");
   } else {
     start_live(&live, args, index);
   }
@@ -1269,7 +1490,7 @@ int main(int argc, char** argv) {
   for (uint32_t lane = 0; lane < args.threads; ++lane) {
     ::pthread_join(threads[lane], nullptr);
   }
-  stop_live(&live);
+  shutdown_live(&live);
   std::printf("server.stopped=1\n");
   return 0;
 }
