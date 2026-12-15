@@ -72,25 +72,21 @@ def write_reply(ok: bool, payload: str) -> None:
     sys.stdout.flush()
 
 
-def serve(run, on_close=None) -> int:
+def serve(run) -> int:
     """The line protocol for hybridd: one text per stdin line, one reply each.
 
     `run(text)` returns `(vectors, table)`: the query embedding (shape (1,
-    dim)) and the tool's text. `on_close`, if given, runs when stdin ends.
+    dim)) and the tool's text.
     """
-    try:
-        for raw in sys.stdin:
-            text = raw.rstrip("\r\n").strip()
-            try:
-                if not text:
-                    raise RuntimeError("the query text is empty")
-                vectors, table = run(text)
-                write_reply(True, embedding_line(vectors) + "\n" + table)
-            except Exception as exc:  # noqa: BLE001
-                write_reply(False, str(exc))
-    finally:
-        if on_close is not None:
-            on_close()
+    for raw in sys.stdin:
+        text = raw.rstrip("\r\n").strip()
+        try:
+            if not text:
+                raise RuntimeError("the query text is empty")
+            vectors, table = run(text)
+            write_reply(True, embedding_line(vectors) + "\n" + table)
+        except Exception as exc:  # noqa: BLE001
+            write_reply(False, str(exc))
     return 0
 
 
@@ -127,11 +123,6 @@ class LiveVector:
             os.path.join(model_dir, "model.onnx"), options,
             providers=["CPUExecutionProvider"],
         )
-        self.temp = tempfile.TemporaryDirectory(prefix="hst-live-")
-        self.query_vset = os.path.join(self.temp.name, "query.vset")
-
-    def close(self) -> None:
-        self.temp.cleanup()
 
     def embed_text(self, text: str) -> np.ndarray:
         # embed.embed_texts prints its progress rate to stdout; swallow it so
@@ -146,13 +137,17 @@ class LiveVector:
         vectors = self.embed_text(text)
         if vectors.shape != (1, embed.DIM):
             raise RuntimeError(f"embedding has shape {vectors.shape}, expected (1, {embed.DIM})")
-        self.gen_data.write_vector_set(self.query_vset, vectors, normalized=True)
-        command = [
-            self.args.tool, "--index", self.args.index, "--vectors", self.args.vectors,
-            "--queries", self.query_vset, "--k", str(self.args.k),
-            "--nprobe", str(self.args.nprobe),
-        ]
-        result = subprocess.run(command, capture_output=True, text=True)
+        # One temporary directory per query, so a helper killed between
+        # queries leaves nothing behind.
+        with tempfile.TemporaryDirectory(prefix="hst-live-") as tmp:
+            query_vset = os.path.join(tmp, "query.vset")
+            self.gen_data.write_vector_set(query_vset, vectors, normalized=True)
+            command = [
+                self.args.tool, "--index", self.args.index, "--vectors", self.args.vectors,
+                "--queries", query_vset, "--k", str(self.args.k),
+                "--nprobe", str(self.args.nprobe),
+            ]
+            result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"ivfpq_topk exited {result.returncode}: "
                                f"{clean_message(result.stderr) or 'no message'}")
@@ -205,8 +200,6 @@ def main(argv) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"error: {clean_message(exc)}", file=sys.stderr)
             return 2
-        finally:
-            engine.close()
 
     try:
         engine = LiveVector(args)
@@ -214,7 +207,7 @@ def main(argv) -> int:
         print("ready=0 " + clean_message(exc), flush=True)
         return 2
     print("ready=1", flush=True)
-    return serve(engine.run, engine.close)
+    return serve(engine.run)
 
 
 if __name__ == "__main__":

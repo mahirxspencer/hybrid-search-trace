@@ -58,6 +58,7 @@ using namespace hst;
 
 constexpr size_t kErrorCap = 512;
 constexpr size_t kMaxHeaderBytes = 16384;
+constexpr uint32_t kDefaultLiveTimeoutMs = 30000;
 
 volatile sig_atomic_t g_stop = 0;
 
@@ -83,6 +84,7 @@ struct Args {
   std::string live_script = "scripts/live_vector.py";
   std::string live_model = "data/model";
   std::string live_python = "python3";
+  uint32_t live_timeout_ms = kDefaultLiveTimeoutMs;
   bool no_live = false;
   uint32_t port = 8080;
   uint32_t threads = 4;
@@ -97,13 +99,15 @@ void print_usage(const char* program) {
       "          [--query-embeddings FILE] [--vector-topk FILE] [--groundtruth FILE]\n"
       "          [--web FILE] [--bench FILE] [--traces DIR]\n"
       "          [--live-script FILE] [--live-model DIR] [--live-python CMD] [--no-live]\n"
+      "          [--live-timeout-ms 30000]\n"
       "          [--port 8080] [--threads 4] [--k 10] [--depth 100]\n"
       "\n"
       "Serves the viewer at /, a trace for a saved query at /api/trace?id=N and\n"
       "a live trace for a typed query at /api/search?q=TEXT. --port 0 binds an\n"
       "ephemeral port and prints the one it got. --no-live turns the typed-query\n"
       "helper off; without it the server starts --live-script with --live-python\n"
-      "and reports live.enabled=0 if the helper cannot start.\n",
+      "and reports live.enabled=0 if the helper cannot start.\n"
+      "--live-timeout-ms is how long one live query waits for the helper's reply.\n",
       program);
 }
 
@@ -172,6 +176,12 @@ bool parse_args(int argc, char** argv, Args* out, char* err, size_t err_cap) {
     } else if (std::strcmp(arg, "--live-python") == 0) {
       if (!take()) return false;
       out->live_python = value;
+    } else if (std::strcmp(arg, "--live-timeout-ms") == 0) {
+      if (!take() || !parse_u32(value, &out->live_timeout_ms) ||
+          out->live_timeout_ms == 0 || out->live_timeout_ms > 3600000) {
+        std::snprintf(err, err_cap, "--live-timeout-ms must be in 1..3600000");
+        return false;
+      }
     } else if (std::strcmp(arg, "--no-live") == 0) {
       out->no_live = true;
     } else if (std::strcmp(arg, "--port") == 0) {
@@ -236,13 +246,15 @@ constexpr size_t kMaxLiveQueryBytes = 400;
 //             ok=1 / embedding=<dim floats> / <tool key block and TSV> / .
 //           or ok=0 / error=<message> / .
 // A helper that exits is started again on the next live request; a helper
-// that does not answer within kLiveTimeoutSeconds is killed.
-constexpr double kLiveTimeoutSeconds = 30.0;
+// that does not answer a query within `timeout_ns` (--live-timeout-ms) is
+// killed. The ready line at startup has its own fixed wait.
+constexpr uint64_t kLiveStartTimeoutNs = 30ull * 1000000000ull;
 
 struct LiveClient {
   std::mutex io_mutex;      // serializes helper exchanges and restarts
   std::mutex status_mutex;  // guards enabled, can_restart, error
   std::vector<std::string> argv;  // helper command, kept for a restart
+  uint64_t timeout_ns = static_cast<uint64_t>(kDefaultLiveTimeoutMs) * 1000000ull;
   pid_t pid = -1;
   int to_child = -1;
   int from_child = -1;
@@ -493,7 +505,7 @@ bool spawn_helper(LiveClient* live, std::string* error) {
   live->to_child = input[1];
   live->from_child = output[0];
 
-  const uint64_t deadline = now_ns() + static_cast<uint64_t>(kLiveTimeoutSeconds * 1e9);
+  const uint64_t deadline = now_ns() + kLiveStartTimeoutNs;
   std::string buffer;
   std::string first;
   const int got = read_line(live->from_child, deadline, &buffer, &first);
@@ -520,6 +532,7 @@ bool spawn_helper(LiveClient* live, std::string* error) {
 // it. A failure turns live search off and keeps `live->error` for the log,
 // /api/stats and /api/search; the server still serves saved queries.
 void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
+  live->timeout_ns = static_cast<uint64_t>(args.live_timeout_ms) * 1000000ull;
   const std::string& index_path = index.tool_value("index.path");
   const std::string& vectors_path = index.tool_value("vectors.path");
   if (index_path.empty() || vectors_path.empty()) {
@@ -558,7 +571,7 @@ int exchange(LiveClient* live, const std::string& text, std::string* payload,
   if (!write_all_fd(live->to_child, line.data(), line.size())) {
     return kExchangeDead;
   }
-  const uint64_t deadline = now_ns() + static_cast<uint64_t>(kLiveTimeoutSeconds * 1e9);
+  const uint64_t deadline = now_ns() + live->timeout_ns;
   std::string buffer;
   std::string reply;
   for (;;) {
@@ -598,10 +611,9 @@ int exchange(LiveClient* live, const std::string& text, std::string* payload,
   return kExchangeRefused;
 }
 
-// Sends one normalised text to the helper and waits (up to
-// kLiveTimeoutSeconds) for its reply. A helper that exited is replaced and
-// the text is tried once more; a helper that times out is killed and the next
-// request starts a new one.
+// Sends one normalised text to the helper and waits (up to `live->timeout_ns`)
+// for its reply. A helper that exited is replaced and the text is tried once
+// more; a helper that times out is killed and the next request starts a new one.
 bool live_request(LiveClient* live, const std::string& text, std::string* payload,
                   std::string* error) {
   std::lock_guard<std::mutex> io_lock(live->io_mutex);

@@ -141,9 +141,12 @@ control characters with spaces, collapses spaces, cuts the text on a code
 point boundary at 400 bytes, and answers 400 for text that is not valid UTF-8
 or has a bad `%` escape. One helper serves one live query at a time. A live
 query that gets no reply from the helper within 30 s answers 502 and kills the
-helper; if the helper exits, the next request starts it again. When the helper
-is not available at all, `/api/stats` reports `live: false` with `live_error`
-and `/api/search` answers 503.
+helper; `--live-timeout-ms` changes that limit. If the helper exits or was
+killed, the next request starts it again. If the helper answers a query with
+an error (`ok=0`), `/api/search` answers 502 with the helper's message and the
+helper stays usable. If the helper cannot start when the server starts,
+`/api/stats` reports `live: false` with `live_error` and `/api/search` answers
+503 with that reason.
 
 ## The trace
 
@@ -321,11 +324,19 @@ trains a 32-list index, runs `ivfpq_topk` on it, and then:
   `k` out of range must answer 400, invalid UTF-8 must answer 400, and a
   401-byte query (`é` after 399 `a`s) must answer 200 with the text cut to
   399 `a`s;
-- kills the live helper and requires the next `/api/search` to answer 200 with
-  the same `final` ids and `/api/stats` to report live search on; starts a
-  second server with `--no-live` and requires the saved trace to answer 200,
-  `/api/stats` to report `live: false` with the reason, and `/api/search` to
-  answer 503;
+- requires a query the helper refuses (`stub-refuse`, answered `ok=0`) to get
+  a 502 with the helper's message while the same helper stays alive and serves
+  the next query; kills the live helper and requires the next `/api/search` to
+  answer 200 with the same `final` ids, a new helper to exist and `/api/stats`
+  to report live search on; starts a server with `--live-timeout-ms 300` and
+  requires a query the helper never answers (`stub-hang`) to get a 502 after
+  the timeout, the helper to be killed, and the next query to answer 200 with
+  the same `final` ids from a new helper; starts a server with a missing live
+  script and requires the saved trace to answer 200, `/api/stats` to report
+  `live: false` with a reason and `/api/search` to answer 503 with that
+  reason; starts a second server with `--no-live` and requires the saved trace
+  to answer 200, `/api/stats` to report `live: false` with the reason, and
+  `/api/search` to answer 503;
 - runs `ivfpq_topk --k 100 --nprobe 8` again on 3 queries and requires 300
   rows, ascending (ADC, id), exact distances against numpy, and the same rows
   as the saved file.

@@ -12,6 +12,11 @@ helper; only the embedding step is replaced.
 The protocol loop and reply format are not copied: serve() in
 scripts/live_vector.py runs them for both helpers.
 
+Two texts trigger the helper failure paths so `make check` can test them:
+`stub-refuse` makes the helper answer ok=0 with REFUSE_MESSAGE, and
+`stub-hang` makes it stop answering until the server closes its stdin or
+kills it.
+
 Protocol (same as scripts/live_vector.py --serve):
   stdout: ready=1 once, then per input line
             ok=1 / embedding=<384 floats> / <tool table> / .
@@ -37,6 +42,9 @@ import live_vector  # noqa: E402  (the shared protocol loop and line format)
 
 COLUMNS = "query\trank\tid\tadc_dist\texact_dist"
 DIM = 384
+REFUSE_TEXT = "stub-refuse"
+REFUSE_MESSAGE = "the stub refused this query"
+HANG_TEXT = "stub-hang"
 
 
 def embed(text: str) -> np.ndarray:
@@ -71,16 +79,22 @@ def main(argv) -> int:
     sys.path.insert(0, os.path.join(os.path.abspath(args.engine_repo), "scripts"))
     import gen_data  # noqa: E402  (the engine's .vset writer)
 
-    temp = tempfile.TemporaryDirectory(prefix="hst-stub-")
-    query_vset = os.path.join(temp.name, "query.vset")
-
     def run(text: str):
+        if text == REFUSE_TEXT:
+            raise RuntimeError(REFUSE_MESSAGE)
+        if text == HANG_TEXT:
+            # Never answer; leave cleanly if the server closes stdin or dies.
+            while sys.stdin.readline() != "":
+                pass
+            raise SystemExit(0)
         vectors = embed(text)
-        gen_data.write_vector_set(query_vset, vectors, normalized=True)
-        result = subprocess.run(
-            [args.tool, "--index", args.index, "--vectors", args.vectors,
-             "--queries", query_vset, "--k", str(args.k), "--nprobe", str(args.nprobe)],
-            capture_output=True, text=True)
+        with tempfile.TemporaryDirectory(prefix="hst-stub-") as tmp:
+            query_vset = os.path.join(tmp, "query.vset")
+            gen_data.write_vector_set(query_vset, vectors, normalized=True)
+            result = subprocess.run(
+                [args.tool, "--index", args.index, "--vectors", args.vectors,
+                 "--queries", query_vset, "--k", str(args.k), "--nprobe", str(args.nprobe)],
+                capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError("ivfpq_topk exited %d: %s" %
                                (result.returncode,
@@ -100,7 +114,7 @@ def main(argv) -> int:
         return 0
 
     print("ready=1", flush=True)
-    return live_vector.serve(run, temp.cleanup)
+    return live_vector.serve(run)
 
 
 if __name__ == "__main__":

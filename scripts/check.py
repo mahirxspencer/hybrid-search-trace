@@ -20,8 +20,12 @@ and the saved tool output, and does not trust the C++ side:
   - the live path: /api/search through the offline helper scripts/live_stub.py,
     where the trace's BM25, RRF, re-rank, exact top-10 and fresh ivfpq_topk
     rows are recomputed from the same deterministic embedding, plus its k=3,
-    bad-request, invalid UTF-8 and 400-byte boundary answers, a killed helper
-    restarted by the next request, and a second server with --no-live;
+    bad-request, invalid UTF-8 and 400-byte boundary answers; a query the
+    helper refuses (ok=0) answers 502 and leaves the helper usable; a killed
+    helper is restarted by the next request; a helper that stops answering is
+    killed at --live-timeout-ms and the next request starts a new one; a
+    helper that cannot start leaves live: false with the reason and /api/search
+    503; and a second server with --no-live;
   - ivfpq_topk: run again on 3 queries, 300 rows, ascending (ADC, id), exact
     distances against numpy, and the same rows as the saved file.
 
@@ -145,10 +149,10 @@ def http_get(port, path, timeout=30):
         return reply.status, reply.read()
 
 
-def http_error_status(port, path):
+def http_error_status(port, path, timeout=30):
     """Returns (status, body) for a request the server is expected to reject."""
     try:
-        return http_get(port, path)
+        return http_get(port, path, timeout=timeout)
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
 
@@ -178,6 +182,27 @@ def stop_server(proc) -> None:
         fail("the server did not stop on SIGTERM")
     if code != 0:
         fail(f"the server exited with {code}")
+
+
+def helper_pids(server_pid):
+    """Pids of a server's live helper children, across all its threads.
+
+    A helper forked by a worker thread is a child of that thread, not of the
+    main thread, so read the children file of every task.
+    """
+    pids = []
+    task_dir = f"/proc/{server_pid}/task"
+    try:
+        tasks = os.listdir(task_dir)
+    except OSError:
+        return pids
+    for task in tasks:
+        try:
+            with open(f"{task_dir}/{task}/children", encoding="utf-8") as handle:
+                pids.extend(int(pid) for pid in handle.read().split())
+        except OSError:
+            continue
+    return sorted(pids)
 
 
 def git_head(repo: str) -> str:
@@ -783,20 +808,31 @@ def main(argv) -> int:
               "the fresh tool rows; bad requests answered 400; 401 bytes cut to 399; "
               "invalid UTF-8 answered 400")
 
+        # A helper that refuses one query (ok=0): 502 with its message, and
+        # the same helper stays usable for the next query.
+        helper_pid = helper_pids(server.pid)
+        if len(helper_pid) != 1:
+            fail(f"expected one live helper child, found {helper_pid!r}")
+        code, payload = http_error_status(
+            port, "/api/search?q=" + urllib.parse.quote(stub.REFUSE_TEXT))
+        if (code != 502 or b'"error"' not in payload or
+                stub.REFUSE_MESSAGE.encode() not in payload):
+            fail(f"a refusing helper answered {code} {payload[:200]!r}, expected 502 "
+                 f"with the helper's message")
+        if helper_pids(server.pid) != helper_pid:
+            fail("a helper that refused one query was replaced or closed")
+        status, body = http_get(port, "/api/stats")
+        refused_stats = json.loads(body)
+        if refused_stats.get("live") is not True or refused_stats.get("live_error") != "":
+            fail("api/stats does not report live search on after a refused query")
+        status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(live_text))
+        if status != 200 or json.loads(body)["final"] != live["final"]:
+            fail("api/search failed after the helper refused one query")
+        print("server: a helper that refused one query (ok=0) answered 502 with its "
+              "message, stayed alive, and served the next query")
+
         # A helper that dies is started again by the next live request.
-        # The helper is a child of the thread that forked it, so read the
-        # children of every task of the server.
-        task_dir = f"/proc/{server.pid}/task"
-        try:
-            children = []
-            for task in os.listdir(task_dir):
-                with open(f"{task_dir}/{task}/children", encoding="utf-8") as handle:
-                    children.extend(handle.read().split())
-        except OSError:
-            children = []
-        if len(children) != 1:
-            fail(f"expected one live helper child, found {children!r}")
-        os.kill(int(children[0]), signal.SIGKILL)
+        os.kill(helper_pid[0], signal.SIGKILL)
         time.sleep(0.3)
         status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(live_text))
         if status != 200:
@@ -804,6 +840,8 @@ def main(argv) -> int:
         again = json.loads(body)
         if again["final"] != live["final"] or again["query"]["text"] != live_text:
             fail("api/search after the helper was killed differs from the first live trace")
+        if len(helper_pids(server.pid)) != 1:
+            fail("a killed live helper was not replaced by one new helper")
         status, body = http_get(port, "/api/stats")
         if json.loads(body).get("live") is not True:
             fail("api/stats reports live search off after the helper restarted")
@@ -827,6 +865,67 @@ def main(argv) -> int:
         print("server: --no-live serves saved traces and answers 503 for live search")
     finally:
         stop_server(off_server)
+
+    # A helper that stops answering: a live query answers 502 after
+    # --live-timeout-ms, the helper is killed, and the next request starts a
+    # new helper.
+    hang_server, hang_port = start_server(
+        server_base, ["--live-script", os.path.join(ROOT, "scripts", "live_stub.py"),
+                      "--live-timeout-ms", "300"])
+    try:
+        hung = helper_pids(hang_server.pid)
+        if len(hung) != 1:
+            fail(f"timeout server: expected one helper child, found {hung!r}")
+        started = time.monotonic()
+        try:
+            code, payload = http_error_status(
+                hang_port, "/api/search?q=" + urllib.parse.quote(stub.HANG_TEXT), timeout=10)
+        except (TimeoutError, urllib.error.URLError) as exc:
+            fail(f"a silent helper did not get a 502 within 10 s: {exc}")
+        elapsed = time.monotonic() - started
+        if code != 502 or b"timed out" not in payload:
+            fail(f"a silent helper answered {code} {payload[:200]!r}, expected 502 with "
+                 f"a timeout error")
+        if elapsed < 0.25 or elapsed > 10.0:
+            fail(f"a 300 ms live timeout answered after {elapsed:.2f} s")
+        if helper_pids(hang_server.pid):
+            fail("a helper that timed out was not killed")
+        status, body = http_get(hang_port, "/api/stats")
+        if json.loads(body).get("live") is not True:
+            fail("api/stats reports live search off after a timeout, before the retry")
+        status, body = http_get(hang_port, "/api/search?q=" + urllib.parse.quote(live_text))
+        if status != 200:
+            fail(f"api/search after a helper timeout answered {status}: {body[:200]!r}")
+        if json.loads(body)["final"] != live["final"]:
+            fail("api/search after a helper timeout differs from the first live trace")
+        if len(helper_pids(hang_server.pid)) != 1:
+            fail("a helper that timed out was not replaced on the next request")
+        print(f"server: a silent helper answered 502 after {elapsed * 1000:.0f} ms "
+              "(a 300 ms timeout), was killed, and the next request started a new helper")
+    finally:
+        stop_server(hang_server)
+
+    # A helper that cannot start: saved traces work, /api/stats reports
+    # live: false with the reason, and live search answers 503 with that reason.
+    dead_server, dead_port = start_server(
+        server_base, ["--live-script", os.path.join(ROOT, "scripts", "no_such_helper.py")])
+    try:
+        status, body = http_get(dead_port, "/api/stats")
+        dead_stats = json.loads(body)
+        dead_error = dead_stats.get("live_error", "")
+        if status != 200 or dead_stats.get("live") is not False or not dead_error:
+            fail("a server whose helper cannot start does not report live: false with a reason")
+        status, body = http_get(dead_port, "/api/trace?id=0&k=10")
+        if status != 200 or body != file_bytes:
+            fail("a server whose helper cannot start did not serve the saved trace")
+        code, payload = http_error_status(dead_port, "/api/search?q=abc")
+        if code != 503 or dead_error.encode() not in payload:
+            fail(f"a server whose helper cannot start answered {code} for /api/search, "
+                 f"expected 503 with live_error")
+        print("server: a helper that cannot start reports live: false with the reason, "
+              "serves saved traces, and answers 503 for live search with the reason")
+    finally:
+        stop_server(dead_server)
 
     # --- ivfpq_topk itself, re-run on 3 queries -----------------------------
     result = subprocess.run(
