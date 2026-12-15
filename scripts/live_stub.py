@@ -12,10 +12,11 @@ helper; only the embedding step is replaced.
 The protocol loop and reply format are not copied: serve() in
 scripts/live_vector.py runs them for both helpers.
 
-Two texts trigger the helper failure paths so `make check` can test them:
-`stub-refuse` makes the helper answer ok=0 with REFUSE_MESSAGE, and
-`stub-hang` makes it stop answering until the server closes its stdin or
-kills it.
+Texts that trigger the helper failure paths so `make check` can test them:
+`stub-refuse` answers ok=0 with REFUSE_MESSAGE; `stub-hang` stops answering
+until the server closes its stdin or kills it; `stub-bad-table` answers ok=1
+with a non-numeric ADC field in the first row; `stub-bad-count` answers ok=1
+with `topk.rows=1`, which does not match the rows.
 
 Protocol (same as scripts/live_vector.py --serve):
   stdout: ready=1 once, then per input line
@@ -45,6 +46,8 @@ DIM = 384
 REFUSE_TEXT = "stub-refuse"
 REFUSE_MESSAGE = "the stub refused this query"
 HANG_TEXT = "stub-hang"
+BAD_TABLE_TEXT = "stub-bad-table"
+BAD_COUNT_TEXT = "stub-bad-count"
 
 
 def embed(text: str) -> np.ndarray:
@@ -104,7 +107,18 @@ def main(argv) -> int:
             raise RuntimeError("ivfpq_topk did not print its column line")
         if not lines[lines.index(COLUMNS) + 1:]:
             raise RuntimeError("ivfpq_topk printed no rows")
-        return vectors, result.stdout
+        table = result.stdout
+        if text == BAD_TABLE_TEXT:
+            at = lines.index(COLUMNS) + 1
+            fields = lines[at].split("\t")
+            fields[3] = "not-a-number"
+            lines[at] = "\t".join(fields)
+            table = "\n".join(lines) + "\n"
+        elif text == BAD_COUNT_TEXT:
+            lines = ["topk.rows=1" if line.startswith("topk.rows=") else line
+                     for line in lines]
+            table = "\n".join(lines) + "\n"
+        return vectors, table
 
     if not args.serve:
         _vectors, table = run(sys.stdin.read().strip())

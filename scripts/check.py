@@ -51,6 +51,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -205,6 +206,16 @@ def helper_pids(server_pid):
     return sorted(pids)
 
 
+@contextmanager
+def running_server(base_args, extra_args):
+    """Starts the server for the `with` block and stops it on the way out."""
+    server, port = start_server(base_args, extra_args)
+    try:
+        yield server, port
+    finally:
+        stop_server(server)
+
+
 def git_head(repo: str) -> str:
     result = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
                             capture_output=True, text=True)
@@ -262,6 +273,115 @@ def read_vector_topk(path: str, query_count: int, doc_count: int):
     if not header:
         fail(f"{path} has no TSV column line")
     return keys, lists
+
+
+def check_fusion(trace, embeddings, query_vector, truth, label):
+    """Checks one trace's exact distances, RRF terms, re-rank and final ids.
+
+    The BM25 and vector lists in the trace must already be checked against
+    their sources by the caller. Returns (worst_rrf, worst_exact,
+    worst_rerank) so the caller can report the largest errors.
+    """
+    bm25_hits = trace["bm25"]["hits"]
+    vector_hits = trace["vector"]["hits"]
+    involved = ({hit["doc"] for hit in bm25_hits} |
+                {hit["doc"] for hit in vector_hits} |
+                {hit["doc"] for hit in trace["rrf"]["hits"]} |
+                {hit["doc"] for hit in trace["rerank"]["hits"]})
+    exact = exact_for(embeddings, query_vector, involved)
+    worst_exact = 0.0
+    for hit in bm25_hits:
+        worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+    for hit in vector_hits:
+        worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+    for hit in trace["rrf"]["hits"]:
+        worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+    if worst_exact > 2e-6:
+        fail(f"{label}: exact distance error {worst_exact:.2e}")
+
+    # RRF: terms, scores and the full fused order.
+    fused = {}
+    for position, hit in enumerate(bm25_hits, start=1):
+        entry = fused.setdefault(hit["doc"], {"bm25": None, "vector": None})
+        entry["bm25"] = position
+    for position, hit in enumerate(vector_hits, start=1):
+        entry = fused.setdefault(hit["doc"], {"bm25": None, "vector": None})
+        entry["vector"] = position
+    reference = []
+    for doc, entry in fused.items():
+        bm25_term = 0.0
+        vector_term = 0.0
+        if entry["bm25"] is not None:
+            bm25_term = 1.0 / (RRF_K + entry["bm25"])
+        if entry["vector"] is not None:
+            vector_term = 1.0 / (RRF_K + entry["vector"])
+        score = bm25_term + vector_term
+        reference.append((-score, doc, entry, bm25_term, vector_term, score))
+    reference.sort(key=lambda item: (item[0], item[1]))
+    rrf_hits = trace["rrf"]["hits"]
+    if trace["rrf"]["k"] != RRF_K:
+        fail(f"{label}: rrf.k is {trace['rrf']['k']}")
+    if [hit["doc"] for hit in rrf_hits] != [item[1] for item in reference]:
+        fail(f"{label}: fused order differs from the RRF reference")
+    worst_rrf = 0.0
+    for position, (hit, item) in enumerate(zip(rrf_hits, reference), start=1):
+        _neg, doc, entry, bm25_term, vector_term, score = item
+        if hit["rank"] != position:
+            fail(f"{label}: fused rank {hit['rank']} at {position}")
+        worst_rrf = max(worst_rrf, abs(hit["score"] - score))
+        if abs(hit["score"] - (bm25_term + vector_term)) > 2e-6:
+            fail(f"{label}: fused row {doc} terms do not sum to the score")
+        if entry["bm25"] is None:
+            if hit["bm25"] is not None:
+                fail(f"{label}: doc {doc} has a BM25 term but no BM25 rank")
+        elif (hit["bm25"] is None or hit["bm25"]["rank"] != entry["bm25"] or
+              abs(hit["bm25"]["term"] - bm25_term) > 1e-6):
+            fail(f"{label}: doc {doc} BM25 term is wrong")
+        if entry["vector"] is None:
+            if hit["vector"] is not None:
+                fail(f"{label}: doc {doc} has a vector term but no vector rank")
+        elif (hit["vector"] is None or hit["vector"]["rank"] != entry["vector"] or
+              abs(hit["vector"]["term"] - vector_term) > 1e-6):
+            fail(f"{label}: doc {doc} vector term is wrong")
+    if worst_rrf > 2e-6:
+        fail(f"{label}: RRF score error {worst_rrf:.2e}")
+
+    # The exact re-rank: the fused list sorted by (exact distance, doc).
+    rerank = trace["rerank"]["hits"]
+    rrf_position = {hit["doc"]: position for position, hit in enumerate(rrf_hits, start=1)}
+    expected_order = sorted(rrf_position, key=lambda doc: (exact[doc], doc))
+    if [hit["doc"] for hit in rerank] != expected_order:
+        fail(f"{label}: re-ranked order differs from exact-distance order")
+    worst_rerank = 0.0
+    for position, hit in enumerate(rerank, start=1):
+        doc = hit["doc"]
+        if hit["rank"] != position:
+            fail(f"{label}: re-rank rank {hit['rank']} at {position}")
+        worst_rerank = max(worst_rerank, abs(exact[doc] - hit["exact"]))
+        if hit["gt_rank"] != (truth.index(doc) + 1 if doc in truth else 0):
+            fail(f"{label}: doc {doc} gt_rank is wrong")
+        if hit["rrf_rank"] != rrf_position[doc]:
+            fail(f"{label}: doc {doc} rrf_rank is wrong")
+        rrf_row = rrf_hits[rrf_position[doc] - 1]
+        if abs(hit["rrf_score"] - rrf_row["score"]) > 2e-6:
+            fail(f"{label}: doc {doc} rrf_score is wrong")
+        parts = 0.0
+        for side in ("bm25", "vector"):
+            want = rrf_row[side]
+            got = hit.get(side)
+            if (want is None) != (got is None):
+                fail(f"{label}: doc {doc} re-rank row {side} term is wrong")
+            if want is not None:
+                if got["rank"] != want["rank"] or abs(got["term"] - want["term"]) > 1e-6:
+                    fail(f"{label}: doc {doc} re-rank row {side} term is wrong")
+                parts += got["term"]
+        if abs(parts - hit["rrf_score"]) > 2e-6:
+            fail(f"{label}: doc {doc} re-rank terms do not sum to rrf_score")
+    if trace["final"] != [hit["doc"] for hit in rerank[:FINAL_K]]:
+        fail(f"{label}: final ids are not the first {FINAL_K} re-ranked ids")
+    if worst_rerank > 2e-6:
+        fail(f"{label}: re-rank exact distance error {worst_rerank:.2e}")
+    return worst_rrf, worst_exact, worst_rerank
 
 
 def main(argv) -> int:
@@ -436,110 +556,13 @@ def main(argv) -> int:
             if abs(hit["adc"] - adc) > 2e-6 or abs(hit["exact"] - exact) > 2e-6:
                 fail(f"query {query_id}: vector row {position} distances differ from ivfpq_topk")
 
-        # Exact distances for every document any list mentions.
-        involved = ({hit["doc"] for hit in bm25_hits} |
-                    {hit["doc"] for hit in vector_hits} |
-                    {hit["doc"] for hit in trace["rrf"]["hits"]} |
-                    {hit["doc"] for hit in trace["rerank"]["hits"]})
-        exact = exact_for(embeddings, query_vector, involved)
-        for hit in bm25_hits:
-            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
-        for hit in vector_hits:
-            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
-        for hit in trace["rrf"]["hits"]:
-            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
-
-        # RRF: terms, scores and the full fused order.
-        fused = {}
-        for position, hit in enumerate(bm25_hits, start=1):
-            entry = fused.setdefault(hit["doc"], {"bm25": (position, hit["score"]), "vector": None})
-            entry["bm25"] = (position, hit["score"])
-        for position, hit in enumerate(vector_hits, start=1):
-            entry = fused.setdefault(hit["doc"], {"bm25": None, "vector": None})
-            entry["vector"] = (position, hit["adc"])
-        rrf_reference = []
-        for doc, entry in fused.items():
-            score = 0.0
-            bm25_term = 0.0
-            vector_term = 0.0
-            if entry["bm25"] is not None:
-                bm25_term = 1.0 / (RRF_K + entry["bm25"][0])
-                score += bm25_term
-            if entry["vector"] is not None:
-                vector_term = 1.0 / (RRF_K + entry["vector"][0])
-                score += vector_term
-            rrf_reference.append((-score, doc, entry, bm25_term, vector_term, score))
-        rrf_reference.sort(key=lambda item: (item[0], item[1]))
-        rrf_hits = trace["rrf"]["hits"]
-        if [hit["doc"] for hit in rrf_hits] != [item[1] for item in rrf_reference]:
-            fail(f"query {query_id}: fused order differs from the RRF reference")
-        if trace["rrf"]["k"] != RRF_K:
-            fail(f"query {query_id}: rrf.k is {trace['rrf']['k']}")
-        for position, (hit, item) in enumerate(zip(rrf_hits, rrf_reference), start=1):
-            _neg, doc, entry, bm25_term, vector_term, score = item
-            if hit["rank"] != position:
-                fail(f"query {query_id}: fused rank {hit['rank']} at {position}")
-            worst_rrf = max(worst_rrf, abs(hit["score"] - score))
-            if abs(hit["score"] - (bm25_term + vector_term)) > 2e-6:
-                fail(f"query {query_id}: fused row {doc} terms do not sum to the score")
-            if entry["bm25"] is None:
-                if hit["bm25"] is not None:
-                    fail(f"query {query_id}: doc {doc} has a BM25 term but no BM25 rank")
-            else:
-                if (hit["bm25"] is None or hit["bm25"]["rank"] != entry["bm25"][0] or
-                        abs(hit["bm25"]["term"] - bm25_term) > 1e-6):
-                    fail(f"query {query_id}: doc {doc} BM25 term is wrong")
-            if entry["vector"] is None:
-                if hit["vector"] is not None:
-                    fail(f"query {query_id}: doc {doc} has a vector term but no vector rank")
-            else:
-                if (hit["vector"] is None or hit["vector"]["rank"] != entry["vector"][0] or
-                        abs(hit["vector"]["term"] - vector_term) > 1e-6):
-                    fail(f"query {query_id}: doc {doc} vector term is wrong")
-        if worst_rrf > 2e-6:
-            fail(f"query {query_id}: RRF score error {worst_rrf:.2e}")
         if trace["ground_truth"] != exact_topk(embeddings, query_vector, FINAL_K):
             fail(f"query {query_id}: ground_truth differs from the exact vector top-10")
-
-        # The exact re-rank: the fused list sorted by (exact distance, doc).
-        rerank = trace["rerank"]["hits"]
-        rrf_position = {hit["doc"]: position for position, hit in enumerate(rrf_hits, start=1)}
-        rrf_score_by_doc = {hit["doc"]: hit["score"] for hit in rrf_hits}
-        truth = trace["ground_truth"]
-        expected_order = sorted(rrf_position, key=lambda doc: (exact[doc], doc))
-        if [hit["doc"] for hit in rerank] != expected_order:
-            fail(f"query {query_id}: re-ranked order differs from exact-distance order")
-        for position, hit in enumerate(rerank, start=1):
-            doc = hit["doc"]
-            if hit["rank"] != position:
-                fail(f"query {query_id}: re-rank rank {hit['rank']} at {position}")
-            worst_rerank = max(worst_rerank, abs(exact[doc] - hit["exact"]))
-            if hit["gt_rank"] != (truth.index(doc) + 1 if doc in truth else 0):
-                fail(f"query {query_id}: doc {doc} gt_rank is wrong")
-            if hit["rrf_rank"] != rrf_position[doc]:
-                fail(f"query {query_id}: doc {doc} rrf_rank is wrong")
-            if abs(hit["rrf_score"] - rrf_score_by_doc[doc]) > 2e-6:
-                fail(f"query {query_id}: doc {doc} rrf_score is wrong")
-            rrf_row = rrf_hits[rrf_position[doc] - 1]
-            parts = 0.0
-            for side in ("bm25", "vector"):
-                want = rrf_row[side]
-                got = hit.get(side)
-                if (want is None) != (got is None):
-                    fail(f"query {query_id}: doc {doc} re-rank row {side} term is wrong")
-                if want is not None:
-                    if (got["rank"] != want["rank"] or
-                            abs(got["term"] - want["term"]) > 1e-6):
-                        fail(f"query {query_id}: doc {doc} re-rank row {side} term is wrong")
-                    parts += got["term"]
-            if abs(parts - hit["rrf_score"]) > 2e-6:
-                fail(f"query {query_id}: doc {doc} re-rank terms do not sum to rrf_score")
-        if trace["final"] != [hit["doc"] for hit in rerank[:FINAL_K]]:
-            fail(f"query {query_id}: final ids are not the first {FINAL_K} re-ranked ids")
-        if worst_exact > 2e-6:
-            fail(f"query {query_id}: exact distance error {worst_exact:.2e}")
-        if worst_rerank > 2e-6:
-            fail(f"query {query_id}: re-rank exact distance error {worst_rerank:.2e}")
+        rrf_error, exact_error, rerank_error = check_fusion(
+            trace, embeddings, query_vector, trace["ground_truth"], f"query {query_id}")
+        worst_rrf = max(worst_rrf, rrf_error)
+        worst_exact = max(worst_exact, exact_error)
+        worst_rerank = max(worst_rerank, rerank_error)
     print(f"bm25: top-10 ids and scores match (max error {worst_bm25:.2e}); every "
           f"candidate's exact distance and term table match")
     print(f"rrf: every fused row's score, both terms and the order match "
@@ -715,70 +738,8 @@ def main(argv) -> int:
             if abs(hit["score"] - score) > 2e-6:
                 fail(f"live BM25 row {hit['doc']} has a wrong score")
 
-        # RRF and the exact re-rank of the live trace.
-        live_fused = {}
-        for position, hit in enumerate(live_bm25, start=1):
-            live_fused.setdefault(hit["doc"], {"bm25": None, "vector": None})["bm25"] = (
-                position, hit["score"])
-        for position, hit in enumerate(vector_hits, start=1):
-            live_fused.setdefault(hit["doc"], {"bm25": None, "vector": None})["vector"] = (
-                position, hit["adc"])
-        live_rrf_reference = []
-        for doc, entry in live_fused.items():
-            score = 0.0
-            terms = {}
-            if entry["bm25"] is not None:
-                terms["bm25"] = 1.0 / (RRF_K + entry["bm25"][0])
-                score += terms["bm25"]
-            if entry["vector"] is not None:
-                terms["vector"] = 1.0 / (RRF_K + entry["vector"][0])
-                score += terms["vector"]
-            live_rrf_reference.append((-score, doc, terms, score))
-        live_rrf_reference.sort(key=lambda item: (item[0], item[1]))
-        live_rrf = live["rrf"]["hits"]
-        if [hit["doc"] for hit in live_rrf] != [item[1] for item in live_rrf_reference]:
-            fail("the live fused order differs from the RRF reference")
-        for position, (hit, item) in enumerate(zip(live_rrf, live_rrf_reference), start=1):
-            _neg, doc, terms, score = item
-            if hit["rank"] != position or abs(hit["score"] - score) > 2e-6:
-                fail(f"live fused row {doc} has a wrong rank or score")
-            for side in ("bm25", "vector"):
-                want = terms.get(side)
-                got = hit[side]
-                if (want is None) != (got is None):
-                    fail(f"live fused row {doc} {side} term is wrong")
-                if want is not None and (got["rank"] != live_fused[doc][side][0] or
-                                         abs(got["term"] - want) > 1e-6):
-                    fail(f"live fused row {doc} {side} term is wrong")
-        live_exact = exact_for(embeddings, live_embedding, set(live_fused))
-        live_rerank = live["rerank"]["hits"]
-        if [hit["doc"] for hit in live_rerank] != sorted(
-                live_fused, key=lambda doc: (live_exact[doc], doc)):
-            fail("the live re-ranked order differs from the exact-distance order")
-        live_truth = live["ground_truth"]
-        for position, hit in enumerate(live_rerank, start=1):
-            doc = hit["doc"]
-            if hit["rank"] != position or abs(hit["exact"] - live_exact[doc]) > 2e-6:
-                fail(f"live re-rank row {doc} has a wrong rank or exact distance")
-            if hit["gt_rank"] != (live_truth.index(doc) + 1 if doc in live_truth else 0):
-                fail(f"live re-rank row {doc} has a wrong gt_rank")
-            rrf_row = live_rrf[hit["rrf_rank"] - 1]
-            if rrf_row["doc"] != doc or abs(hit["rrf_score"] - rrf_row["score"]) > 2e-6:
-                fail(f"live re-rank row {doc} has a wrong rrf_rank or rrf_score")
-            parts = 0.0
-            for side in ("bm25", "vector"):
-                want = rrf_row[side]
-                got = hit[side]
-                if (want is None) != (got is None):
-                    fail(f"live re-rank row {doc} {side} term is wrong")
-                if want is not None:
-                    if got["rank"] != want["rank"] or abs(got["term"] - want["term"]) > 1e-6:
-                        fail(f"live re-rank row {doc} {side} term is wrong")
-                    parts += got["term"]
-            if abs(parts - hit["rrf_score"]) > 2e-6:
-                fail(f"live re-rank row {doc} terms do not sum to rrf_score")
-        if live["final"] != [hit["doc"] for hit in live_rerank[:FINAL_K]]:
-            fail("the live final ids are not the first 10 re-ranked ids")
+        # RRF, exact distances, the re-rank and final ids of the live trace.
+        check_fusion(live, embeddings, live_embedding, live["ground_truth"], "the live query")
 
         # k=3 cuts final only; a missing, empty or badly encoded q is rejected.
         status, body = http_get(port, "/api/search?k=3&q=" + urllib.parse.quote(live_text))
@@ -831,6 +792,27 @@ def main(argv) -> int:
         print("server: a helper that refused one query (ok=0) answered 502 with its "
               "message, stayed alive, and served the next query")
 
+        # A malformed ok=1 reply (a bad TSV row, or a row count that does not
+        # match the rows) answers 502 and leaves the helper usable.
+        for bad_text, expected in ((stub.BAD_TABLE_TEXT, b"bad TSV row"),
+                                   (stub.BAD_COUNT_TEXT, b"row counts")):
+            code, payload = http_error_status(
+                port, "/api/search?q=" + urllib.parse.quote(bad_text), timeout=10)
+            if code != 502 or expected not in payload or b'"error"' not in payload:
+                fail(f"a malformed helper reply answered {code} {payload[:200]!r}, "
+                     f"expected 502 mentioning {expected!r}")
+        if helper_pids(server.pid) != helper_pid:
+            fail("a helper that sent a malformed reply was replaced or closed")
+        status, body = http_get(port, "/api/stats")
+        bad_stats = json.loads(body)
+        if bad_stats.get("live") is not True or bad_stats.get("live_error") != "":
+            fail("api/stats does not report live search on after a malformed reply")
+        status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(live_text))
+        if status != 200 or json.loads(body)["final"] != live["final"]:
+            fail("api/search failed after a malformed helper reply")
+        print("server: malformed ok=1 replies (a bad TSV row, a wrong topk.rows) answered "
+              "502 and the helper stayed usable")
+
         # A helper that dies is started again by the next live request.
         os.kill(helper_pid[0], signal.SIGKILL)
         time.sleep(0.3)
@@ -850,8 +832,7 @@ def main(argv) -> int:
         stop_server(server)
 
     # A second server with --no-live: saved traces work, live search is 503.
-    off_server, off_port = start_server(server_base, ["--no-live"])
-    try:
+    with running_server(server_base, ["--no-live"]) as (_, off_port):
         status, body = http_get(off_port, "/api/trace?id=0&k=10")
         if status != 200 or body != file_bytes:
             fail("--no-live server did not serve the same saved trace")
@@ -863,16 +844,13 @@ def main(argv) -> int:
         if code != 503 or b'"error"' not in payload:
             fail(f"--no-live /api/search answered {code}, expected 503 with an error message")
         print("server: --no-live serves saved traces and answers 503 for live search")
-    finally:
-        stop_server(off_server)
 
     # A helper that stops answering: a live query answers 502 after
     # --live-timeout-ms, the helper is killed, and the next request starts a
     # new helper.
-    hang_server, hang_port = start_server(
-        server_base, ["--live-script", os.path.join(ROOT, "scripts", "live_stub.py"),
-                      "--live-timeout-ms", "300"])
-    try:
+    with running_server(
+            server_base, ["--live-script", os.path.join(ROOT, "scripts", "live_stub.py"),
+                          "--live-timeout-ms", "300"]) as (hang_server, hang_port):
         hung = helper_pids(hang_server.pid)
         if len(hung) != 1:
             fail(f"timeout server: expected one helper child, found {hung!r}")
@@ -902,14 +880,12 @@ def main(argv) -> int:
             fail("a helper that timed out was not replaced on the next request")
         print(f"server: a silent helper answered 502 after {elapsed * 1000:.0f} ms "
               "(a 300 ms timeout), was killed, and the next request started a new helper")
-    finally:
-        stop_server(hang_server)
 
     # A helper that cannot start: saved traces work, /api/stats reports
     # live: false with the reason, and live search answers 503 with that reason.
-    dead_server, dead_port = start_server(
-        server_base, ["--live-script", os.path.join(ROOT, "scripts", "no_such_helper.py")])
-    try:
+    with running_server(
+            server_base, ["--live-script", os.path.join(ROOT, "scripts", "no_such_helper.py")],
+    ) as (_, dead_port):
         status, body = http_get(dead_port, "/api/stats")
         dead_stats = json.loads(body)
         dead_error = dead_stats.get("live_error", "")
@@ -924,8 +900,6 @@ def main(argv) -> int:
                  f"expected 503 with live_error")
         print("server: a helper that cannot start reports live: false with the reason, "
               "serves saved traces, and answers 503 for live search with the reason")
-    finally:
-        stop_server(dead_server)
 
     # --- ivfpq_topk itself, re-run on 3 queries -----------------------------
     result = subprocess.run(

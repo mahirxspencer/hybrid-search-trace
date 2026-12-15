@@ -16,41 +16,40 @@
 // JSON. The load test measures that path; the vector list itself is the
 // engine tool's output, run once by `make vector`.
 //
-// A live query uses the same pipeline, but its vector list is fresh: one
-// helper process (`scripts/live_vector.py`, started with the server and
-// shared under a mutex) embeds the text with the same ONNX MiniLM model,
-// runs `ivfpq_topk` on the packed index and returns the tool's table plus the
-// embedding. The server then scans all embeddings for the live query's exact
-// top-10, and runs BM25 on the text, RRF and the exact re-rank.
+// A live query uses the same pipeline, but its vector list is fresh: the
+// helper child in src/live_client.cpp (`scripts/live_vector.py`, started with
+// the server and shared under a mutex) embeds the text with the same ONNX
+// MiniLM model, runs `ivfpq_topk` on the packed index and returns the tool's
+// table plus the embedding. The server then scans all embeddings for the live
+// query's exact top-10, and runs BM25 on the text, RRF and the exact re-rank.
 //
 // Concurrency is a fixed pool: `--threads` workers, each with its own BM25
 // score array. Accepted connections wait in one queue; a worker serves a
 // whole keep-alive connection before taking the next.
 #include <arpa/inet.h>
-#include <cctype>
-#include <cerrno>
-#include <cmath>
-#include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
+#include <cctype>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "hybrid.h"
 #include "json.h"
+#include "live_client.h"
 
 namespace {
 
@@ -58,7 +57,8 @@ using namespace hst;
 
 constexpr size_t kErrorCap = 512;
 constexpr size_t kMaxHeaderBytes = 16384;
-constexpr uint32_t kDefaultLiveTimeoutMs = 30000;
+constexpr uint32_t kLiveTruthK = 10;
+constexpr size_t kMaxLiveQueryBytes = 400;
 
 volatile sig_atomic_t g_stop = 0;
 
@@ -81,10 +81,7 @@ struct Args {
   std::string web = "web/index.html";
   std::string bench = "bench/bench.json";
   std::string traces = "traces";
-  std::string live_script = "scripts/live_vector.py";
-  std::string live_model = "data/model";
-  std::string live_python = "python3";
-  uint32_t live_timeout_ms = kDefaultLiveTimeoutMs;
+  LiveOptions live;
   bool no_live = false;
   uint32_t port = 8080;
   uint32_t threads = 4;
@@ -169,16 +166,16 @@ bool parse_args(int argc, char** argv, Args* out, char* err, size_t err_cap) {
       out->traces = value;
     } else if (std::strcmp(arg, "--live-script") == 0) {
       if (!take()) return false;
-      out->live_script = value;
+      out->live.script = value;
     } else if (std::strcmp(arg, "--live-model") == 0) {
       if (!take()) return false;
-      out->live_model = value;
+      out->live.model = value;
     } else if (std::strcmp(arg, "--live-python") == 0) {
       if (!take()) return false;
-      out->live_python = value;
+      out->live.python = value;
     } else if (std::strcmp(arg, "--live-timeout-ms") == 0) {
-      if (!take() || !parse_u32(value, &out->live_timeout_ms) ||
-          out->live_timeout_ms == 0 || out->live_timeout_ms > 3600000) {
+      if (!take() || !parse_u32(value, &out->live.timeout_ms) ||
+          out->live.timeout_ms == 0 || out->live.timeout_ms > 3600000) {
         std::snprintf(err, err_cap, "--live-timeout-ms must be in 1..3600000");
         return false;
       }
@@ -233,66 +230,6 @@ bool read_text(const std::string& path, std::string* out) {
   return true;
 }
 
-// --- live typed queries -----------------------------------------------------
-
-constexpr uint32_t kLiveTruthK = 10;
-constexpr size_t kMaxLiveQueryBytes = 400;
-
-// One helper child process, shared by the worker threads. One exchange at a
-// time is serialized by `io_mutex`; `enabled`, `can_restart` and `error` are
-// guarded by `status_mutex` and never held across helper I/O, so /api/stats
-// answers while a live query runs. Protocol (one query text per line):
-//   stdout: ready=1 once (or ready=0 <reason>), then per text
-//             ok=1 / embedding=<dim floats> / <tool key block and TSV> / .
-//           or ok=0 / error=<message> / .
-// A helper that exits is started again on the next live request; a helper
-// that does not answer a query within `timeout_ns` (--live-timeout-ms) is
-// killed. The ready line at startup has its own fixed wait.
-constexpr uint64_t kLiveStartTimeoutNs = 30ull * 1000000000ull;
-
-struct LiveClient {
-  std::mutex io_mutex;      // serializes helper exchanges and restarts
-  std::mutex status_mutex;  // guards enabled, can_restart, error
-  std::vector<std::string> argv;  // helper command, kept for a restart
-  uint64_t timeout_ns = static_cast<uint64_t>(kDefaultLiveTimeoutMs) * 1000000ull;
-  pid_t pid = -1;
-  int to_child = -1;
-  int from_child = -1;
-  bool enabled = false;
-  bool can_restart = false;
-  std::string error;
-};
-
-void set_live_status(LiveClient* live, bool enabled, const std::string& error) {
-  std::lock_guard<std::mutex> lock(live->status_mutex);
-  live->enabled = enabled;
-  live->error = error;
-  if (enabled) {
-    live->can_restart = true;
-  }
-}
-
-// True when a live request can be tried now: the helper is running, or it ran
-// before and can be started again. Otherwise `error` says why not.
-bool live_available(LiveClient* live, std::string* error) {
-  std::lock_guard<std::mutex> lock(live->status_mutex);
-  if (live->enabled || live->can_restart) {
-    return true;
-  }
-  *error = live->error.empty() ? "live search is off" : live->error;
-  return false;
-}
-
-std::string one_line(const std::string& text) {
-  std::string out = text;
-  for (char& c : out) {
-    if (c == '\n' || c == '\r' || c == '\t') {
-      c = ' ';
-    }
-  }
-  return out;
-}
-
 std::string error_json(const std::string& message) {
   Json json;
   json.begin_object();
@@ -300,549 +237,6 @@ std::string error_json(const std::string& message) {
   json.str(message);
   json.end_object();
   return json.text();
-}
-
-bool parse_uint_string(const std::string& text, uint64_t* out) noexcept {
-  if (text.empty() || text[0] == '-') {
-    return false;
-  }
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') {
-    return false;
-  }
-  *out = static_cast<uint64_t>(value);
-  return true;
-}
-
-bool parse_real_string(const std::string& text, double* out) noexcept {
-  if (text.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  const double value = std::strtod(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
-    return false;
-  }
-  *out = value;
-  return true;
-}
-
-bool write_all_fd(int fd, const char* data, size_t size) {
-  size_t sent = 0;
-  while (sent < size) {
-    const ssize_t n = ::write(fd, data + sent, size - sent);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return false;
-    }
-    if (n == 0) {
-      return false;
-    }
-    sent += static_cast<size_t>(n);
-  }
-  return true;
-}
-
-// Reads one line from the helper's pipe before `deadline_ns`. Returns 1 for a
-// line, 0 on timeout, -1 on end of file or error.
-int read_line(int fd, uint64_t deadline_ns, std::string* buffer, std::string* line) {
-  for (;;) {
-    const size_t newline = buffer->find('\n');
-    if (newline != std::string::npos) {
-      *line = buffer->substr(0, newline);
-      buffer->erase(0, newline + 1);
-      if (!line->empty() && line->back() == '\r') {
-        line->pop_back();
-      }
-      return 1;
-    }
-    const uint64_t now = now_ns();
-    if (now >= deadline_ns) {
-      return 0;
-    }
-    const uint64_t left_ms = (deadline_ns - now + 999999ull) / 1000000ull;
-    struct pollfd pfd{fd, POLLIN, 0};
-    const int ready = ::poll(&pfd, 1, left_ms > 2000 ? 2000 : static_cast<int>(left_ms));
-    if (ready == 0) {
-      continue;
-    }
-    if (ready < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return -1;
-    }
-    char chunk[4096];
-    const ssize_t got = ::read(fd, chunk, sizeof(chunk));
-    if (got < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      return -1;
-    }
-    if (got == 0) {
-      return -1;
-    }
-    buffer->append(chunk, static_cast<size_t>(got));
-    if (buffer->size() > 4u * 1024 * 1024) {
-      return -1;
-    }
-  }
-}
-
-void close_helper_fds(LiveClient* live) {
-  if (live->to_child >= 0) {
-    ::close(live->to_child);
-    live->to_child = -1;
-  }
-  if (live->from_child >= 0) {
-    ::close(live->from_child);
-    live->from_child = -1;
-  }
-}
-
-// Reaps the child. With `force` the child is killed first; otherwise its
-// stdin is already closed and it gets two seconds to leave, then SIGTERM.
-void reap_helper(LiveClient* live, bool force) {
-  if (live->pid <= 0) {
-    live->pid = -1;
-    return;
-  }
-  int status = 0;
-  if (!force) {
-    for (int attempt = 0; attempt < 100; ++attempt) {
-      const pid_t got = ::waitpid(live->pid, &status, WNOHANG);
-      if (got == live->pid || (got < 0 && errno != EINTR)) {
-        live->pid = -1;
-        return;
-      }
-      ::usleep(20000);
-    }
-    ::kill(live->pid, SIGTERM);
-  } else {
-    ::kill(live->pid, SIGKILL);
-  }
-  while (::waitpid(live->pid, &status, 0) < 0 && errno == EINTR) {
-  }
-  live->pid = -1;
-}
-
-// Ends a helper that still speaks the protocol: closing its stdin ends its
-// input loop.
-void stop_helper(LiveClient* live) {
-  close_helper_fds(live);
-  reap_helper(live, false);
-}
-
-// Ends a helper that stopped answering.
-void abort_helper(LiveClient* live) {
-  close_helper_fds(live);
-  reap_helper(live, true);
-}
-
-void shutdown_live(LiveClient* live) {
-  std::lock_guard<std::mutex> io_lock(live->io_mutex);
-  close_helper_fds(live);
-  reap_helper(live, false);
-  std::lock_guard<std::mutex> status_lock(live->status_mutex);
-  live->enabled = false;
-}
-
-// Forks and execs the stored helper command and waits for its readiness line.
-// On failure everything is closed and reaped and `error` says what happened.
-bool spawn_helper(LiveClient* live, std::string* error) {
-  if (live->argv.empty()) {
-    *error = "the live helper command is empty";
-    return false;
-  }
-  std::vector<char*> argv;
-  argv.reserve(live->argv.size() + 1);
-  for (std::string& text : live->argv) {
-    argv.push_back(text.data());
-  }
-  argv.push_back(nullptr);
-
-  int input[2] = {-1, -1};
-  int output[2] = {-1, -1};
-  if (::pipe(input) != 0 || ::pipe(output) != 0) {
-    *error = std::string("cannot create pipes: ") + std::strerror(errno);
-    if (input[0] >= 0) {
-      ::close(input[0]);
-      ::close(input[1]);
-    }
-    if (output[0] >= 0) {
-      ::close(output[0]);
-      ::close(output[1]);
-    }
-    return false;
-  }
-  const pid_t pid = ::fork();
-  if (pid < 0) {
-    *error = std::string("cannot fork: ") + std::strerror(errno);
-    ::close(input[0]);
-    ::close(input[1]);
-    ::close(output[0]);
-    ::close(output[1]);
-    return false;
-  }
-  if (pid == 0) {
-    ::dup2(input[0], STDIN_FILENO);
-    ::dup2(output[1], STDOUT_FILENO);
-    ::close(input[0]);
-    ::close(input[1]);
-    ::close(output[0]);
-    ::close(output[1]);
-    ::execvp(argv[0], argv.data());
-    std::fprintf(stderr, "live helper exec failed for %s: %s\n", argv[0], std::strerror(errno));
-    ::_exit(127);
-  }
-  ::close(input[0]);
-  ::close(output[1]);
-  live->pid = pid;
-  live->to_child = input[1];
-  live->from_child = output[0];
-
-  const uint64_t deadline = now_ns() + kLiveStartTimeoutNs;
-  std::string buffer;
-  std::string first;
-  const int got = read_line(live->from_child, deadline, &buffer, &first);
-  if (got == 1 && first == "ready=1") {
-    return true;
-  }
-  if (got == 0) {
-    *error = "the live helper did not become ready in time";
-  } else if (first.compare(0, 8, "ready=0 ") == 0) {
-    *error = first.substr(8);
-  } else if (first.rfind("ready=0", 0) == 0) {
-    *error = "the live helper could not start";
-  } else if (got < 0) {
-    *error = "the live helper exited before it was ready (check --live-python and "
-             "--live-script)";
-  } else {
-    *error = "unexpected greeting from the live helper";
-  }
-  abort_helper(live);
-  return false;
-}
-
-// Builds the helper command from the index's recorded tool paths and starts
-// it. A failure turns live search off and keeps `live->error` for the log,
-// /api/stats and /api/search; the server still serves saved queries.
-void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
-  live->timeout_ns = static_cast<uint64_t>(args.live_timeout_ms) * 1000000ull;
-  const std::string& index_path = index.tool_value("index.path");
-  const std::string& vectors_path = index.tool_value("vectors.path");
-  if (index_path.empty() || vectors_path.empty()) {
-    set_live_status(live, false, "the saved tool table has no index.path or vectors.path");
-    return;
-  }
-  live->argv = {
-      args.live_python, args.live_script, "--serve",
-      "--tool", index.tool_path(),
-      "--engine-repo", index.engine_repo(),
-      "--index", index_path,
-      "--vectors", vectors_path,
-      "--model-dir", args.live_model,
-      "--k", std::to_string(index.tool_k()),
-      "--nprobe", std::to_string(index.nprobe()),
-  };
-  std::lock_guard<std::mutex> io_lock(live->io_mutex);
-  std::string error;
-  if (!spawn_helper(live, &error)) {
-    set_live_status(live, false, error);
-    return;
-  }
-  set_live_status(live, true, "");
-}
-
-constexpr int kExchangeOk = 0;
-constexpr int kExchangeRefused = 1;  // the helper answered ok=0
-constexpr int kExchangeTimeout = 2;
-constexpr int kExchangeDead = 3;     // the helper's pipe closed
-
-// One exchange with the running helper: sends the text, reads lines up to the
-// "." line, and splits the ok=1 payload or the ok=0 error message.
-int exchange(LiveClient* live, const std::string& text, std::string* payload,
-             std::string* error) {
-  const std::string line = text + "\n";
-  if (!write_all_fd(live->to_child, line.data(), line.size())) {
-    return kExchangeDead;
-  }
-  const uint64_t deadline = now_ns() + live->timeout_ns;
-  std::string buffer;
-  std::string reply;
-  for (;;) {
-    std::string row;
-    const int got = read_line(live->from_child, deadline, &buffer, &row);
-    if (got == 0) {
-      return kExchangeTimeout;
-    }
-    if (got < 0) {
-      return kExchangeDead;
-    }
-    if (row == ".") {
-      break;
-    }
-    reply += row;
-    reply += '\n';
-  }
-  const size_t first_end = reply.find('\n');
-  const std::string head = first_end == std::string::npos ? reply : reply.substr(0, first_end);
-  if (head == "ok=1") {
-    *payload = first_end == std::string::npos ? std::string() : reply.substr(first_end + 1);
-    return kExchangeOk;
-  }
-  if (head == "ok=0") {
-    std::string message = first_end == std::string::npos ? std::string()
-                                                         : reply.substr(first_end + 1);
-    while (!message.empty() && message.back() == '\n') {
-      message.pop_back();
-    }
-    if (message.compare(0, 6, "error=") == 0) {
-      message = message.substr(6);
-    }
-    *error = message.empty() ? "the live helper failed" : message;
-    return kExchangeRefused;
-  }
-  *error = "malformed reply from the live helper";
-  return kExchangeRefused;
-}
-
-// Sends one normalised text to the helper and waits (up to `live->timeout_ns`)
-// for its reply. A helper that exited is replaced and the text is tried once
-// more; a helper that times out is killed and the next request starts a new one.
-bool live_request(LiveClient* live, const std::string& text, std::string* payload,
-                  std::string* error) {
-  std::lock_guard<std::mutex> io_lock(live->io_mutex);
-  std::string status_error;
-  if (!live_available(live, &status_error)) {
-    *error = status_error;
-    return false;
-  }
-  bool running = false;
-  {
-    std::lock_guard<std::mutex> lock(live->status_mutex);
-    running = live->enabled;
-  }
-  if (!running) {
-    std::string spawn_error;
-    if (!spawn_helper(live, &spawn_error)) {
-      set_live_status(live, false, spawn_error);
-      *error = "the live helper could not restart: " + spawn_error;
-      return false;
-    }
-    set_live_status(live, true, "");
-  }
-  for (int attempt = 0; attempt < 2; ++attempt) {
-    const int outcome = exchange(live, text, payload, error);
-    if (outcome == kExchangeOk) {
-      set_live_status(live, true, "");
-      return true;
-    }
-    if (outcome == kExchangeRefused) {
-      set_live_status(live, true, "");
-      return false;
-    }
-    if (outcome == kExchangeTimeout) {
-      abort_helper(live);
-      set_live_status(live, false, "the live helper timed out");
-      *error = "the live helper timed out";
-      return false;
-    }
-    // Dead pipe: the helper exited or closed its streams. Restart it once.
-    stop_helper(live);
-    std::string spawn_error;
-    if (!spawn_helper(live, &spawn_error)) {
-      set_live_status(live, false, "the live helper exited; restart failed: " + spawn_error);
-      *error = "the live helper exited and could not restart: " + spawn_error;
-      return false;
-    }
-    set_live_status(live, true, "");
-  }
-  stop_helper(live);
-  set_live_status(live, false, "the live helper exited");
-  *error = "the live helper exited";
-  return false;
-}
-
-// Parses one helper reply: the embedding line, the tool's key block and its
-// TSV rows. The reply must describe one run of ivfpq_topk against this index;
-// every key and row is checked before the data reaches the search.
-bool parse_live_table(const std::string& payload, const HybridIndex& index, LiveQuery* live,
-                      std::string* error) {
-  const std::string header = "query\trank\tid\tadc_dist\texact_dist";
-  std::vector<std::string> lines;
-  size_t start = 0;
-  while (start < payload.size()) {
-    size_t end = payload.find('\n', start);
-    if (end == std::string::npos) {
-      end = payload.size();
-    }
-    if (end > start) {
-      lines.push_back(payload.substr(start, end - start));
-    }
-    start = end + 1;
-  }
-  std::unordered_map<std::string, std::string> keys;
-  bool has_embedding = false;
-  size_t at = 0;
-  for (; at < lines.size() && lines[at] != header; ++at) {
-    const size_t equal = lines[at].find('=');
-    if (equal == std::string::npos || equal == 0) {
-      *error = "bad line in the live tool table";
-      return false;
-    }
-    const std::string key = lines[at].substr(0, equal);
-    const std::string value = lines[at].substr(equal + 1);
-    if (key != "embedding") {
-      keys[key] = value;
-      continue;
-    }
-    live->embedding.clear();
-    size_t begin = 0;
-    for (;;) {
-      const size_t comma = value.find(',', begin);
-      const size_t stop = comma == std::string::npos ? value.size() : comma;
-      double number = 0.0;
-      if (!parse_real_string(value.substr(begin, stop - begin), &number)) {
-        *error = "bad embedding in the live helper reply";
-        return false;
-      }
-      live->embedding.push_back(static_cast<float>(number));
-      if (comma == std::string::npos) {
-        break;
-      }
-      begin = comma + 1;
-    }
-    has_embedding = true;
-  }
-  if (at >= lines.size()) {
-    *error = "the live tool table has no column line";
-    return false;
-  }
-  if (!has_embedding) {
-    *error = "the live helper reply has no embedding";
-    return false;
-  }
-  if (live->embedding.size() != index.dim()) {
-    *error = "the live embedding has the wrong dimension";
-    return false;
-  }
-
-  std::string message;
-  const auto require = [&](const char* key, std::string* value) -> bool {
-    const auto it = keys.find(key);
-    if (it == keys.end()) {
-      message = std::string("the live tool table has no key ") + key;
-      return false;
-    }
-    *value = it->second;
-    return true;
-  };
-  const auto require_u64 = [&](const char* key, uint64_t* value) -> bool {
-    std::string text;
-    if (!require(key, &text) || !parse_uint_string(text, value)) {
-      message = std::string("the live tool table has a bad key ") + key;
-      return false;
-    }
-    return true;
-  };
-  std::string tool;
-  uint64_t ntotal = 0, dim = 0, nlist = 0, m = 0, kpq = 0, query_rows = 0;
-  uint64_t topk_k = 0, nprobe = 0, tool_rows = 0, tool_queries = 0, min_rows = 0;
-  uint64_t short_queries = 0, scanned = 0;
-  double total_ms = 0.0;
-  std::string total_text;
-  if (!require("tool", &tool) || tool != "ivfpq_topk") {
-    message = "the live helper did not run ivfpq_topk";
-  } else if (!require_u64("index.ntotal", &ntotal) || ntotal != index.documents().size() ||
-             !require_u64("index.dim", &dim) || dim != index.dim() ||
-             !require_u64("index.nlist", &nlist) || nlist != index.index_nlist() ||
-             !require_u64("index.m", &m) || m != index.index_m() ||
-             !require_u64("index.kpq", &kpq) || kpq != index.index_kpq() ||
-             !require_u64("queries.ntotal", &query_rows) || query_rows != 1) {
-    if (message.empty()) {
-      message = "the live helper ran against a different index";
-    }
-  } else if (!require_u64("topk.k", &topk_k) || topk_k != index.tool_k() ||
-             !require_u64("topk.nprobe", &nprobe) || nprobe != index.nprobe()) {
-    if (message.empty()) {
-      message = "the live tool ran with a different k or nprobe";
-    }
-  } else if (!require_u64("topk.rows", &tool_rows) ||
-             !require_u64("topk.queries", &tool_queries) || tool_queries != 1 ||
-             !require_u64("topk.min_rows_per_query", &min_rows) ||
-             !require_u64("topk.short_queries", &short_queries) ||
-             !require_u64("topk.scanned_vectors", &scanned) ||
-             !require("topk.total_ms", &total_text) ||
-             !parse_real_string(total_text, &total_ms) || total_ms < 0.0) {
-    if (message.empty()) {
-      message = "the live tool table has bad topk keys";
-    }
-  }
-  if (!message.empty()) {
-    *error = message;
-    return false;
-  }
-
-  std::vector<VectorHit> hits;
-  std::vector<char> seen(static_cast<size_t>(index.documents().size()), 0);
-  double last_adc = -1.0;
-  for (size_t row = at + 1; row < lines.size(); ++row) {
-    std::vector<std::string> fields;
-    size_t field_start = 0;
-    for (;;) {
-      const size_t tab = lines[row].find('\t', field_start);
-      if (tab == std::string::npos) {
-        fields.push_back(lines[row].substr(field_start));
-        break;
-      }
-      fields.push_back(lines[row].substr(field_start, tab - field_start));
-      field_start = tab + 1;
-    }
-    uint64_t query = 0, rank = 0, doc = 0;
-    double adc = 0.0, exact = 0.0;
-    if (fields.size() != 5 || !parse_uint_string(fields[0], &query) || query != 0 ||
-        !parse_uint_string(fields[1], &rank) || rank != hits.size() + 1 ||
-        !parse_uint_string(fields[2], &doc) || doc >= index.documents().size() ||
-        !parse_real_string(fields[3], &adc) || !parse_real_string(fields[4], &exact)) {
-      *error = "the live tool table has a bad row";
-      return false;
-    }
-    if (seen[static_cast<size_t>(doc)] != 0) {
-      *error = "the live tool table repeats a document id";
-      return false;
-    }
-    seen[static_cast<size_t>(doc)] = 1;
-    if (!hits.empty() && adc < last_adc) {
-      *error = "the live tool rows are not ordered by ADC distance";
-      return false;
-    }
-    last_adc = adc;
-    hits.push_back(VectorHit{static_cast<uint32_t>(doc), static_cast<uint32_t>(rank),
-                             static_cast<float>(adc), static_cast<float>(exact)});
-  }
-  if (hits.empty()) {
-    *error = "the live tool table has no rows";
-    return false;
-  }
-  if (tool_rows != hits.size() || min_rows != hits.size() ||
-      short_queries != (hits.size() == topk_k ? 0 : 1)) {
-    *error = "the live tool row counts do not match its table";
-    return false;
-  }
-  live->vector.hits = std::move(hits);
-  live->vector.topk_k = static_cast<uint32_t>(topk_k);
-  live->vector.nprobe = static_cast<uint32_t>(nprobe);
-  live->vector.rows = tool_rows;
-  live->vector.min_rows_per_query = static_cast<uint32_t>(min_rows);
-  live->vector.short_queries = short_queries;
-  live->vector.scanned_vectors = scanned;
-  live->vector.total_ms = total_ms;
-  return true;
 }
 
 int hex_digit(char c) {
@@ -1393,7 +787,7 @@ int main(int argc, char** argv) {
   if (args.no_live) {
     set_live_status(&live, false, "disabled by --no-live");
   } else {
-    start_live(&live, args, index);
+    start_live(&live, args.live, index);
   }
   server.live = &live;
 

@@ -326,7 +326,10 @@ trains a 32-list index, runs `ivfpq_topk` on it, and then:
   399 `a`s;
 - requires a query the helper refuses (`stub-refuse`, answered `ok=0`) to get
   a 502 with the helper's message while the same helper stays alive and serves
-  the next query; kills the live helper and requires the next `/api/search` to
+  the next query; requires malformed `ok=1` replies (`stub-bad-table`: a
+  non-numeric ADC field; `stub-bad-count`: a wrong `topk.rows`) to answer 502
+  while the helper stays alive and serves the next query; kills the live
+  helper and requires the next `/api/search` to
   answer 200 with the same `final` ids, a new helper to exist and `/api/stats`
   to report live search on; starts a server with `--live-timeout-ms 300` and
   requires a query the helper never answers (`stub-hang`) to get a 502 after
@@ -369,6 +372,8 @@ claim. The real numbers are in `bench/bench.json` and `bench/load.json`.
 ```
 src/bm25.{h,cpp}        own-code BM25 index, search and term contributions
 src/hybrid.{h,cpp}      load the data and the tool's rows, BM25, RRF, exact re-rank, trace JSON
+src/tool_table.{h,cpp}  one parser for the ivfpq_topk text table (keys, column line, rows)
+src/live_client.{h,cpp} the live-query helper process: protocol, restart, timeout, reply checks
 src/hybridd.cpp         HTTP server: viewer, /api/trace, /api/search, /api/queries, /api/stats
 src/hybrid_bench.cpp    Recall@10, latency, traces/ and bench/bench.json
 src/json.h              small JSON writer

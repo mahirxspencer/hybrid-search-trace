@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "json.h"
+#include "tool_table.h"
 
 namespace hst {
 namespace {
@@ -80,54 +81,25 @@ bool read_rows(const std::string& path,
   return true;
 }
 
-bool parse_u64_text(const std::string& text, uint64_t* out) noexcept {
-  if (text.empty() || text[0] == '-') {
+bool read_text_file(const std::string& path, std::string* out, char* err, size_t err_cap) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    set_error(err, err_cap, "cannot open %s", path.c_str());
     return false;
   }
-  char* end = nullptr;
-  const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-  if (end == text.c_str() || *end != '\0') {
+  out->clear();
+  char buffer[65536];
+  size_t got = 0;
+  while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    out->append(buffer, got);
+  }
+  const bool bad = std::ferror(file) != 0;
+  std::fclose(file);
+  if (bad) {
+    set_error(err, err_cap, "cannot read %s", path.c_str());
     return false;
   }
-  *out = static_cast<uint64_t>(value);
   return true;
-}
-
-bool parse_u32_text(const std::string& text, uint32_t* out) noexcept {
-  uint64_t value = 0;
-  if (!parse_u64_text(text, &value) || value > 0xFFFFFFFFull) {
-    return false;
-  }
-  *out = static_cast<uint32_t>(value);
-  return true;
-}
-
-bool parse_double_text(const std::string& text, double* out) noexcept {
-  if (text.empty()) {
-    return false;
-  }
-  char* end = nullptr;
-  const double value = std::strtod(text.c_str(), &end);
-  if (end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
-    return false;
-  }
-  *out = value;
-  return true;
-}
-
-std::vector<std::string> split_tabs(const std::string& line) {
-  std::vector<std::string> fields;
-  size_t start = 0;
-  for (;;) {
-    const size_t tab = line.find('\t', start);
-    if (tab == std::string::npos) {
-      fields.push_back(line.substr(start));
-      break;
-    }
-    fields.push_back(line.substr(start, tab - start));
-    start = tab + 1;
-  }
-  return fields;
 }
 
 }  // namespace
@@ -283,100 +255,51 @@ const std::string& HybridIndex::tool_value(const char* key) const {
 // The saved output of scripts/vector_topk.py: `key=value` lines, the tool's
 // column header, then its TSV rows exactly as ivfpq_topk printed them.
 bool HybridIndex::load_vector_topk(const std::string& path, char* err, size_t err_cap) {
-  std::FILE* file = std::fopen(path.c_str(), "rb");
-  if (file == nullptr) {
-    set_error(err, err_cap, "cannot open %s", path.c_str());
-    return false;
-  }
   vector_lists_.assign(queries_.size(), {});
   tool_keys_.clear();
   tool_map_.clear();
-  bool header = false;
-  bool ok = true;
-  uint64_t counted_rows = 0;
+  std::string text;
+  if (!read_text_file(path, &text, err, err_cap)) {
+    return false;
+  }
+  ToolTable table;
+  std::string parse_error;
+  if (!parse_tool_table(text, &table, &parse_error)) {
+    set_error(err, err_cap, "%s: %s", path.c_str(), parse_error.c_str());
+    return false;
+  }
+  tool_keys_ = std::move(table.keys);
+  tool_map_ = std::move(table.map);
   // Compared as printed doubles: casting to float first can round a printed
   // value up by a few ULPs and turn a printed tie into an apparent decrease.
   std::vector<double> last_adc(queries_.size(), -1.0);
-  char* line = nullptr;
-  size_t capacity = 0;
-  ssize_t length = 0;
-  while (ok && (length = ::getline(&line, &capacity, file)) != -1) {
-    while (length > 0 && (line[length - 1] == '\n' || line[length - 1] == '\r')) {
-      line[--length] = '\0';
-    }
-    if (length == 0) {
-      continue;
-    }
-    const std::string text(line, static_cast<size_t>(length));
-    if (!header) {
-      if (text == "query\trank\tid\tadc_dist\texact_dist") {
-        header = true;
-        continue;
-      }
-      const size_t equal = text.find('=');
-      if (equal == std::string::npos) {
-        set_error(err, err_cap, "%s: expected key=value or the TSV header, got '%s'",
-                  path.c_str(), text.c_str());
-        ok = false;
-        break;
-      }
-      const std::string key = text.substr(0, equal);
-      const std::string value = text.substr(equal + 1);
-      tool_keys_.emplace_back(key, value);
-      tool_map_[key] = value;
-      continue;
-    }
-    const std::vector<std::string> fields = split_tabs(text);
-    uint32_t query = 0;
-    uint32_t rank = 0;
-    uint32_t doc = 0;
-    double adc = 0.0;
-    double exact = 0.0;
-    if (fields.size() != 5 || !parse_u32_text(fields[0], &query) ||
-        !parse_u32_text(fields[1], &rank) || !parse_u32_text(fields[2], &doc) ||
-        !parse_double_text(fields[3], &adc) || !parse_double_text(fields[4], &exact)) {
-      set_error(err, err_cap, "%s: bad TSV row '%s'", path.c_str(), text.c_str());
-      ok = false;
-      break;
-    }
-    if (query >= queries_.size()) {
-      set_error(err, err_cap, "%s: query %u is outside 0..%zu", path.c_str(), query,
+  for (const ToolRow& row : table.rows) {
+    if (row.query >= queries_.size()) {
+      set_error(err, err_cap, "%s: query %u is outside 0..%zu", path.c_str(), row.query,
                 queries_.size() - 1);
-      ok = false;
-      break;
+      return false;
     }
-    if (doc >= documents_.size()) {
-      set_error(err, err_cap, "%s: id %u is outside 0..%zu", path.c_str(), doc,
+    if (row.doc >= documents_.size()) {
+      set_error(err, err_cap, "%s: id %u is outside 0..%zu", path.c_str(), row.doc,
                 documents_.size() - 1);
-      ok = false;
-      break;
+      return false;
     }
-    std::vector<VectorHit>& list = vector_lists_[query];
-    if (rank != list.size() + 1) {
+    std::vector<VectorHit>& list = vector_lists_[row.query];
+    if (row.rank != list.size() + 1) {
       set_error(err, err_cap, "%s: query %u has rank %u where %zu was expected", path.c_str(),
-                query, rank, list.size() + 1);
-      ok = false;
-      break;
+                row.query, row.rank, list.size() + 1);
+      return false;
     }
-    if (last_adc[query] >= 0.0 && adc < last_adc[query]) {
+    if (last_adc[row.query] >= 0.0 && row.adc < last_adc[row.query]) {
       set_error(err, err_cap, "%s: query %u rows are not ordered by ADC distance", path.c_str(),
-                query);
-      ok = false;
-      break;
+                row.query);
+      return false;
     }
-    last_adc[query] = adc;
-    list.push_back(VectorHit{doc, rank, static_cast<float>(adc), static_cast<float>(exact)});
-    ++counted_rows;
+    last_adc[row.query] = row.adc;
+    list.push_back(VectorHit{row.doc, row.rank, static_cast<float>(row.adc),
+                             static_cast<float>(row.exact)});
   }
-  std::free(line);
-  std::fclose(file);
-  if (!ok) {
-    return false;
-  }
-  if (!header) {
-    set_error(err, err_cap, "%s has no TSV header", path.c_str());
-    return false;
-  }
+  const uint64_t counted_rows = table.rows.size();
 
   const auto require_u64 = [&](const char* key, uint64_t* out) -> bool {
     if (!parse_u64_text(tool_value(key), out)) {
