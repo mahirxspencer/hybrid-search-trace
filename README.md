@@ -260,7 +260,7 @@ are from the build log of the index that is on disk. The original
 
 `make check` needs no network, no model and no dump: it builds the fixture and
 its 32-list index from `scripts/make_small.py`, then runs the whole path. On a
-fresh clone from GitHub, with the engine tools already built, it took 21.7 s on
+fresh clone from GitHub, with the engine tools already built, it took 28.4 s on
 this machine.
 
 ## The engine tools called
