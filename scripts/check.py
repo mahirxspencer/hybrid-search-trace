@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""The 1k-document acceptance: `make check`.
+
+The engine tool ranks the vector list; scripts/vector_topk.py saves its TSV;
+this project's C++ adds BM25, RRF, the exact re-rank and the trace. The check
+rebuilds the same steps independently in Python from the text, the embeddings
+and the saved tool output, and does not trust the C++ side:
+
+  - vector_top100.tsv: header keys, ranks, ADC order, ids, exact distances
+    against numpy, and the engine commit against the engine repo;
+  - BM25: tokenizer, postings, idf, length normalisation, top-10 order, and
+    every candidate's exact distance and term table;
+  - the vector list: every trace row equals the tool row (rank, id, ADC, exact);
+  - RRF: every fused document's two terms, score, fused order and fused set;
+  - the re-rank: the fused list sorted by exact distance, the top-k final ids,
+    the ground truth against numpy, and gt_rank;
+  - bench.json: every recall recomputed from the traces, and the tool timing;
+  - the server: /, /healthz, /api/queries, /api/stats, /api/trace, byte identity
+    with the benchmark's file, and 40 concurrent requests;
+  - ivfpq_topk: run again on 3 queries, 300 rows, ascending (ADC, id), exact
+    distances against numpy, and the same rows as the saved file.
+
+The BM25 stopword list and tokenizer are duplicated here on purpose: this is
+the independent implementation the C++ one is checked against.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+import urllib.request
+from collections import Counter
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "been", "but", "by", "for",
+    "from", "had", "has", "have", "he", "her", "his", "i", "if", "in", "into",
+    "is", "it", "its", "of", "on", "or", "our", "she", "so", "that", "the",
+    "their", "them", "then", "there", "these", "they", "this", "to", "was",
+    "we", "were", "what", "when", "where", "which", "who", "will", "with",
+    "you", "your",
+}
+K1 = 1.2
+B = 0.75
+RRF_K = 60.0
+DEPTH = 100
+NPROBE = 8
+TOOL_K = 100
+FINAL_K = 10
+WORD = re.compile(r"[a-z0-9]+")
+COLUMNS = "query\trank\tid\tadc_dist\texact_dist"
+
+
+def fail(message: str) -> "NoReturn":
+    print(f"FAIL: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def tokenize(text: str):
+    return [word for word in WORD.findall(text.lower())
+            if len(word) >= 2 and word not in STOPWORDS]
+
+
+def read_tsv(path: str):
+    rows = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.rstrip("\n")
+            if line:
+                parts = line.split("\t")
+                rows.append((int(parts[0]), parts[1], parts[2]))
+    return rows
+
+
+def build_bm25(docs):
+    postings = {}
+    lengths = []
+    for doc, text in enumerate(docs):
+        tokens = tokenize(text)
+        lengths.append(len(tokens))
+        for term, tf in Counter(tokens).items():
+            postings.setdefault(term, {})[doc] = tf
+    return postings, lengths
+
+
+def bm25_scores(query, postings, lengths):
+    n = len(lengths)
+    average = sum(lengths) / n
+    scores = {}
+    for term in set(tokenize(query)):
+        plist = postings.get(term)
+        if not plist:
+            continue
+        df = len(plist)
+        idf = math.log(1.0 + (n - df + 0.5) / (df + 0.5))
+        for doc, tf in plist.items():
+            norm = 1.0 - B + B * lengths[doc] / average
+            scores[doc] = scores.get(doc, 0.0) + idf * tf * (K1 + 1.0) / (
+                tf + K1 * norm)
+    return scores
+
+
+def top(scores, k):
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))[:k]
+
+
+def exact_all(embeddings, query):
+    diff = embeddings - query
+    return np.cumsum(diff * diff, axis=1, dtype=np.float32)[:, -1]
+
+
+def exact_for(embeddings, query, ids):
+    order = np.array(sorted(ids), dtype=np.int64)
+    diff = embeddings[order] - query
+    d2 = np.cumsum(diff * diff, axis=1, dtype=np.float32)[:, -1]
+    return {int(doc): float(value) for doc, value in zip(order, d2)}
+
+
+def exact_topk(embeddings, query, k):
+    order = np.argsort(exact_all(embeddings, query), kind="stable")[:k]
+    return [int(doc) for doc in order]
+
+
+def http_get(port, path, timeout=30):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as reply:
+        return reply.status, reply.read()
+
+
+def git_head(repo: str) -> str:
+    result = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"],
+                            capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def parse_tool_output(text: str):
+    """Split ivfpq_topk stdout into its key block and TSV rows."""
+    keys = {}
+    rows = []
+    header = False
+    for line in text.splitlines():
+        if not header:
+            if line == COLUMNS:
+                header = True
+                continue
+            key, sep, value = line.partition("=")
+            if not sep:
+                fail(f"unexpected ivfpq_topk line: {line!r}")
+            keys[key] = value
+            continue
+        parts = line.split("\t")
+        if len(parts) != 5:
+            fail(f"bad ivfpq_topk row: {line!r}")
+        rows.append((int(parts[0]), int(parts[1]), int(parts[2]),
+                     float(parts[3]), float(parts[4])))
+    if not header:
+        fail("ivfpq_topk did not print its column line")
+    return keys, rows
+
+
+def read_vector_topk(path: str, query_count: int, doc_count: int):
+    keys = {}
+    lists = [[] for _ in range(query_count)]
+    header = False
+    with open(path, encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.rstrip("\n")
+            if not line:
+                continue
+            if not header:
+                if line == COLUMNS:
+                    header = True
+                    continue
+                key, sep, value = line.partition("=")
+                if not sep:
+                    fail(f"{path}: unexpected line before the table: {line!r}")
+                keys[key] = value
+                continue
+            parts = line.split("\t")
+            if len(parts) != 5:
+                fail(f"{path}: bad TSV row: {line!r}")
+            lists[int(parts[0])].append((int(parts[1]), int(parts[2]),
+                                         float(parts[3]), float(parts[4])))
+    if not header:
+        fail(f"{path} has no TSV column line")
+    return keys, lists
+
+
+def main(argv) -> int:
+    parser = argparse.ArgumentParser(description="Run the 1k-document acceptance.")
+    parser.add_argument("--data", default="check", help="fixture directory")
+    parser.add_argument("--server", default="build/hybridd", help="server binary")
+    parser.add_argument("--topk", default=os.path.join(ROOT, "..", "disk-ivfpq",
+                                                       "build", "ivfpq_topk"),
+                        help="ivfpq_topk binary")
+    parser.add_argument("--engine", default=os.path.join(ROOT, "..", "disk-ivfpq"),
+                        help="disk-ivfpq checkout")
+    args = parser.parse_args(argv)
+
+    data = args.data
+    docs = read_tsv(os.path.join(data, "docs.tsv"))
+    queries = read_tsv(os.path.join(data, "queries.tsv"))
+    embeddings = np.load(os.path.join(data, "embeddings.npy"))
+    query_embeddings = np.load(os.path.join(data, "query_embeddings.npy"))
+    if embeddings.shape != (len(docs), 384):
+        fail(f"embeddings shape {embeddings.shape} does not match {len(docs)} docs")
+    if query_embeddings.shape != (len(queries), 384):
+        fail(f"query embeddings shape {query_embeddings.shape} does not match")
+    query_count = len(queries)
+
+    # --- the saved ivfpq_topk output ----------------------------------------
+    tool_path = os.path.join(data, "vector_top100.tsv")
+    keys, tool_lists = read_vector_topk(tool_path, query_count, len(docs))
+    required = ["tool", "index.ntotal", "index.dim", "index.nlist", "index.m",
+                "index.kpq", "topk.k", "topk.nprobe", "topk.queries", "topk.rows",
+                "topk.min_rows_per_query", "topk.short_queries", "topk.scanned_vectors",
+                "topk.total_ms", "engine.commit", "engine.repo", "tool.path",
+                "index.bytes", "queries.ntotal"]
+    missing = [key for key in required if key not in keys]
+    if missing:
+        fail(f"{tool_path} is missing keys: {missing}")
+    if keys["tool"] != "ivfpq_topk":
+        fail(f"{tool_path}: tool={keys['tool']}")
+    if keys["topk.k"] != str(TOOL_K) or keys["topk.nprobe"] != str(NPROBE):
+        fail(f"{tool_path}: k={keys['topk.k']} nprobe={keys['topk.nprobe']}, "
+             f"expected k={TOOL_K} nprobe={NPROBE}")
+    if keys["topk.queries"] != str(query_count) or keys["queries.ntotal"] != str(query_count):
+        fail(f"{tool_path}: query count mismatch")
+    if keys["index.ntotal"] != str(len(docs)) or keys["index.dim"] != "384":
+        fail(f"{tool_path}: index shape does not match the corpus")
+    if keys["index.bytes"] != str(os.path.getsize(os.path.join(data, "index.ivfpq"))):
+        fail(f"{tool_path}: index.bytes does not match index.ivfpq")
+    engine_head = git_head(args.engine)
+    if not engine_head or keys["engine.commit"] != engine_head:
+        fail(f"{tool_path}: engine.commit={keys['engine.commit']} but {args.engine} "
+             f"is at {engine_head or 'unknown'}")
+    if not os.path.exists(os.path.join(ROOT, keys["tool.path"])):
+        fail(f"{tool_path}: tool.path does not exist")
+    if not os.path.isdir(os.path.join(ROOT, keys["engine.repo"])):
+        fail(f"{tool_path}: engine.repo does not exist")
+
+    total_rows = 0
+    short_queries = 0
+    for query_id, rows in enumerate(tool_lists):
+        if not rows:
+            fail(f"{tool_path}: query {query_id} has no rows")
+        if len(rows) > TOOL_K:
+            fail(f"{tool_path}: query {query_id} has {len(rows)} rows, more than {TOOL_K}")
+        if len(rows) < TOOL_K:
+            short_queries += 1
+        ids = [row[1] for row in rows]
+        if len(set(ids)) != len(ids):
+            fail(f"{tool_path}: query {query_id} has a repeated id")
+        for position, (rank, doc, adc, _exact) in enumerate(rows, start=1):
+            if rank != position:
+                fail(f"{tool_path}: query {query_id} rank {rank} at position {position}")
+            if not 0 <= doc < len(docs):
+                fail(f"{tool_path}: query {query_id} id {doc} is out of range")
+            if position > 1 and adc < rows[position - 2][2]:
+                fail(f"{tool_path}: query {query_id} ADC distance decreases")
+        exact = exact_all(embeddings[ids], query_embeddings[query_id])
+        worst = max(abs(float(e) - row[3]) for e, row in zip(exact, rows))
+        if worst > 2e-6:
+            fail(f"{tool_path}: query {query_id} exact distance error {worst:.2e}")
+        total_rows += len(rows)
+    if keys["topk.rows"] != str(total_rows):
+        fail(f"{tool_path}: topk.rows={keys['topk.rows']} but {total_rows} rows were read")
+    if keys["topk.short_queries"] != str(short_queries):
+        fail(f"{tool_path}: topk.short_queries={keys['topk.short_queries']} but {short_queries}")
+    if keys["topk.min_rows_per_query"] != str(min(len(rows) for rows in tool_lists)):
+        fail(f"{tool_path}: topk.min_rows_per_query mismatch")
+    if not float(keys["topk.total_ms"]) > 0.0:
+        fail(f"{tool_path}: topk.total_ms is not positive")
+    print(f"vector tool: {total_rows} rows, k={TOOL_K}, nprobe={NPROBE}, "
+          f"engine {engine_head[:7]}, ADC ascending, exact distances match")
+
+    # --- the traces ---------------------------------------------------------
+    trace_dir = os.path.join(data, "traces")
+    names = sorted(name for name in os.listdir(trace_dir) if name.startswith("q"))
+    if len(names) != query_count:
+        fail(f"{len(names)} trace files for {len(queries)} queries")
+    traces = []
+    for index, name in enumerate(names):
+        with open(os.path.join(trace_dir, name), encoding="utf-8") as handle:
+            trace = json.load(handle)
+        if trace["format"] != "hybrid-search-trace/1":
+            fail(f"{name} has format {trace['format']}")
+        if trace["query"]["id"] != index:
+            fail(f"{name} holds query {trace['query']['id']}")
+        params = trace["params"]
+        if (params["k"] != FINAL_K or params["depth"] != DEPTH or
+                params["nprobe"] != NPROBE or abs(params["rrf_k"] - RRF_K) > 1e-9):
+            fail(f"{name} has params {params}")
+        engine = trace["engine"]
+        if (engine["commit"] != keys["engine.commit"] or
+                engine["topk_k"] != TOOL_K or engine["nprobe"] != NPROBE or
+                engine["rows"] != total_rows or engine["dim"] != 384):
+            fail(f"{name} engine block does not match the saved tool output")
+        if len(trace["bm25"]["hits"]) < FINAL_K or len(trace["bm25"]["hits"]) > DEPTH:
+            fail(f"{name} has {len(trace['bm25']['hits'])} BM25 candidates")
+        if len(trace["vector"]["hits"]) != len(tool_lists[index]):
+            fail(f"{name} has {len(trace['vector']['hits'])} vector rows, the tool "
+                 f"printed {len(tool_lists[index])}")
+        fused_count = len(trace["rrf"]["hits"])
+        if not DEPTH <= fused_count <= 2 * DEPTH:
+            fail(f"{name} has {fused_count} fused rows")
+        if len(trace["rerank"]["hits"]) != fused_count:
+            fail(f"{name} rerank has {len(trace['rerank']['hits'])} rows, "
+                 f"fused has {fused_count}")
+        if len(trace["final"]) != FINAL_K:
+            fail(f"{name} final has {len(trace['final'])} ids, expected {FINAL_K}")
+        traces.append(trace)
+    print(f"traces: {len(traces)} files, both lists, fused order and re-ranked order")
+
+    postings, lengths = build_bm25([f"{title}. {text}" for _id, title, text in docs])
+    worst_bm25 = 0.0
+    worst_rrf = 0.0
+    worst_exact = 0.0
+    worst_rerank = 0.0
+    for query_id, trace in enumerate(traces):
+        query = queries[query_id]
+        query_vector = query_embeddings[query_id]
+
+        # BM25: top-10 order and scores, then every candidate's exact distance
+        # and term table.
+        scores = bm25_scores(query[2], postings, lengths)
+        reference = top(scores, FINAL_K)
+        bm25_hits = trace["bm25"]["hits"]
+        if [hit["doc"] for hit in bm25_hits[:FINAL_K]] != [doc for doc, _ in reference]:
+            fail(f"query {query_id}: BM25 top-10 differs")
+        for hit, (_doc, score) in zip(bm25_hits[:FINAL_K], reference):
+            worst_bm25 = max(worst_bm25, abs(hit["score"] - score))
+        if worst_bm25 > 2e-6:
+            fail(f"query {query_id}: BM25 score error {worst_bm25:.2e}")
+        for position, hit in enumerate(bm25_hits, start=1):
+            if hit["rank"] != position:
+                fail(f"query {query_id}: BM25 rank {hit['rank']} at {position}")
+            for part in hit["terms"]:
+                term = part["term"]
+                if postings.get(term, {}).get(hit["doc"], 0) != part["tf"]:
+                    fail(f"query {query_id}: BM25 row {hit['doc']} has tf "
+                         f"{part['tf']} for {term}")
+                if len(postings.get(term, {})) != part["df"]:
+                    fail(f"query {query_id}: BM25 row {hit['doc']} has df "
+                         f"{part['df']} for {term}")
+            contributions = sum(part["contribution"] for part in hit["terms"])
+            if abs(contributions - hit["score"]) > 2e-5:
+                fail(f"query {query_id}: BM25 row {hit['doc']} terms do not sum to the score")
+        if any(bm25_hits[i]["score"] < bm25_hits[i + 1]["score"] for i in range(len(bm25_hits) - 1)):
+            fail(f"query {query_id}: BM25 hits are not ordered by score")
+
+        # Vector list equals the tool's rows for this query.
+        vector_hits = trace["vector"]["hits"]
+        for position, (hit, row) in enumerate(zip(vector_hits, tool_lists[query_id]), start=1):
+            rank, doc, adc, exact = row
+            if hit["rank"] != rank or hit["doc"] != doc or hit["rank"] != position:
+                fail(f"query {query_id}: vector row {position} differs from ivfpq_topk")
+            if abs(hit["adc"] - adc) > 2e-6 or abs(hit["exact"] - exact) > 2e-6:
+                fail(f"query {query_id}: vector row {position} distances differ from ivfpq_topk")
+
+        # Exact distances for every document any list mentions.
+        involved = ({hit["doc"] for hit in bm25_hits} |
+                    {hit["doc"] for hit in vector_hits} |
+                    {hit["doc"] for hit in trace["rrf"]["hits"]} |
+                    {hit["doc"] for hit in trace["rerank"]["hits"]})
+        exact = exact_for(embeddings, query_vector, involved)
+        for hit in bm25_hits:
+            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+        for hit in vector_hits:
+            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+        for hit in trace["rrf"]["hits"]:
+            worst_exact = max(worst_exact, abs(exact[hit["doc"]] - hit["exact"]))
+
+        # RRF: terms, scores and the full fused order.
+        fused = {}
+        for position, hit in enumerate(bm25_hits, start=1):
+            entry = fused.setdefault(hit["doc"], {"bm25": (position, hit["score"]), "vector": None})
+            entry["bm25"] = (position, hit["score"])
+        for position, hit in enumerate(vector_hits, start=1):
+            entry = fused.setdefault(hit["doc"], {"bm25": None, "vector": None})
+            entry["vector"] = (position, hit["adc"])
+        rrf_reference = []
+        for doc, entry in fused.items():
+            score = 0.0
+            bm25_term = 0.0
+            vector_term = 0.0
+            if entry["bm25"] is not None:
+                bm25_term = 1.0 / (RRF_K + entry["bm25"][0])
+                score += bm25_term
+            if entry["vector"] is not None:
+                vector_term = 1.0 / (RRF_K + entry["vector"][0])
+                score += vector_term
+            rrf_reference.append((-score, doc, entry, bm25_term, vector_term, score))
+        rrf_reference.sort(key=lambda item: (item[0], item[1]))
+        rrf_hits = trace["rrf"]["hits"]
+        if [hit["doc"] for hit in rrf_hits] != [item[1] for item in rrf_reference]:
+            fail(f"query {query_id}: fused order differs from the RRF reference")
+        if trace["rrf"]["k"] != RRF_K:
+            fail(f"query {query_id}: rrf.k is {trace['rrf']['k']}")
+        for position, (hit, item) in enumerate(zip(rrf_hits, rrf_reference), start=1):
+            _neg, doc, entry, bm25_term, vector_term, score = item
+            if hit["rank"] != position:
+                fail(f"query {query_id}: fused rank {hit['rank']} at {position}")
+            worst_rrf = max(worst_rrf, abs(hit["score"] - score))
+            if abs(hit["score"] - (bm25_term + vector_term)) > 2e-6:
+                fail(f"query {query_id}: fused row {doc} terms do not sum to the score")
+            if entry["bm25"] is None:
+                if hit["bm25"] is not None:
+                    fail(f"query {query_id}: doc {doc} has a BM25 term but no BM25 rank")
+            else:
+                if (hit["bm25"] is None or hit["bm25"]["rank"] != entry["bm25"][0] or
+                        abs(hit["bm25"]["term"] - bm25_term) > 1e-6):
+                    fail(f"query {query_id}: doc {doc} BM25 term is wrong")
+            if entry["vector"] is None:
+                if hit["vector"] is not None:
+                    fail(f"query {query_id}: doc {doc} has a vector term but no vector rank")
+            else:
+                if (hit["vector"] is None or hit["vector"]["rank"] != entry["vector"][0] or
+                        abs(hit["vector"]["term"] - vector_term) > 1e-6):
+                    fail(f"query {query_id}: doc {doc} vector term is wrong")
+        if worst_rrf > 2e-6:
+            fail(f"query {query_id}: RRF score error {worst_rrf:.2e}")
+        if trace["ground_truth"] != exact_topk(embeddings, query_vector, FINAL_K):
+            fail(f"query {query_id}: ground_truth differs from the exact vector top-10")
+
+        # The exact re-rank: the fused list sorted by (exact distance, doc).
+        rerank = trace["rerank"]["hits"]
+        rrf_position = {hit["doc"]: position for position, hit in enumerate(rrf_hits, start=1)}
+        rrf_score_by_doc = {hit["doc"]: hit["score"] for hit in rrf_hits}
+        truth = trace["ground_truth"]
+        expected_order = sorted(rrf_position, key=lambda doc: (exact[doc], doc))
+        if [hit["doc"] for hit in rerank] != expected_order:
+            fail(f"query {query_id}: re-ranked order differs from exact-distance order")
+        for position, hit in enumerate(rerank, start=1):
+            doc = hit["doc"]
+            if hit["rank"] != position:
+                fail(f"query {query_id}: re-rank rank {hit['rank']} at {position}")
+            worst_rerank = max(worst_rerank, abs(exact[doc] - hit["exact"]))
+            if hit["gt_rank"] != (truth.index(doc) + 1 if doc in truth else 0):
+                fail(f"query {query_id}: doc {doc} gt_rank is wrong")
+            if hit["rrf_rank"] != rrf_position[doc]:
+                fail(f"query {query_id}: doc {doc} rrf_rank is wrong")
+            if abs(hit["rrf_score"] - rrf_score_by_doc[doc]) > 2e-6:
+                fail(f"query {query_id}: doc {doc} rrf_score is wrong")
+        if trace["final"] != [hit["doc"] for hit in rerank[:FINAL_K]]:
+            fail(f"query {query_id}: final ids are not the first {FINAL_K} re-ranked ids")
+        if worst_exact > 2e-6:
+            fail(f"query {query_id}: exact distance error {worst_exact:.2e}")
+        if worst_rerank > 2e-6:
+            fail(f"query {query_id}: re-rank exact distance error {worst_rerank:.2e}")
+    print(f"bm25: top-10 ids and scores match (max error {worst_bm25:.2e}); every "
+          f"candidate's exact distance and term table match")
+    print(f"rrf: every fused row's score, both terms and the order match "
+          f"(max error {worst_rrf:.2e})")
+    print("rerank: every fused document is ordered by (exact distance, id); the top "
+          f"10 is the final list (max error {worst_rerank:.2e})")
+    print("ground truth: every trace matches the exact vector top-10")
+
+    # --- bench.json: recalls from the traces, tool timing --------------------
+    with open(os.path.join(data, "bench.json"), encoding="utf-8") as handle:
+        bench = json.load(handle)
+    if (bench["queries"] != query_count or bench["k"] != FINAL_K or
+            bench["depth"] != DEPTH or bench["nprobe"] != NPROBE or
+            abs(bench["rrf_k"] - RRF_K) > 1e-9 or bench["engine"]["commit"] != engine_head):
+        fail("bench.json params do not match the traces")
+    if abs(bench["methods"]["vector"]["total_ms"] - float(keys["topk.total_ms"])) > 1e-6:
+        fail("bench.json vector total_ms does not match the tool's topk.total_ms")
+    for method, key in (("bm25", "bm25"), ("vector", "vector"), ("rrf", "rrf"),
+                        ("rerank", "rerank")):
+        hits = 0
+        for query_id, trace in enumerate(traces):
+            truth = set(trace["ground_truth"])
+            ids = [hit["doc"] for hit in trace[key]["hits"][:FINAL_K]]
+            hits += sum(1 for doc in ids if doc in truth)
+        recall = hits / (query_count * FINAL_K)
+        reported = bench["methods"][method]["recall_at_k"]
+        if abs(recall - reported) > 1e-6:
+            fail(f"{method} recall {reported} != recomputed {recall}")
+        print(f"recall@{FINAL_K}: {method} {recall:.3f} (bench.json agrees)")
+    if bench["methods"]["vector"]["recall_at_k"] < 0.3:
+        fail("the vector list is below 0.3 recall on the fixture")
+    if bench["methods"]["rrf"]["recall_at_k"] < 0.3:
+        fail("the fused list is below 0.3 recall on the fixture")
+    if bench["methods"]["rerank"]["recall_at_k"] < 0.3:
+        fail("the re-ranked list is below 0.3 recall on the fixture")
+    vector_qps = bench["methods"]["vector"]["qps"]
+    expected_qps = query_count / (float(keys["topk.total_ms"]) / 1000.0)
+    if abs(vector_qps - expected_qps) > 0.02 * expected_qps:
+        fail(f"vector qps {vector_qps} does not match queries / topk.total_ms ({expected_qps})")
+
+    # --- the server ---------------------------------------------------------
+    server = subprocess.Popen(
+        [args.server,
+         "--docs", os.path.join(data, "docs.tsv"),
+         "--queries", os.path.join(data, "queries.tsv"),
+         "--embeddings", os.path.join(data, "embeddings.npy"),
+         "--query-embeddings", os.path.join(data, "query_embeddings.npy"),
+         "--vector-topk", os.path.join(data, "vector_top100.tsv"),
+         "--groundtruth", os.path.join(data, "groundtruth.tsv"),
+         "--port", "0", "--threads", "4"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    port = None
+    try:
+        for line in server.stdout:
+            if line.startswith("server.port="):
+                port = int(line.split("=", 1)[1])
+            if line.startswith("server.ready="):
+                break
+        if port is None:
+            fail(f"the server did not report a port: {server.stderr.read()}")
+        status, body = http_get(port, "/healthz")
+        if status != 200 or body.strip() != b"ok":
+            fail("healthz did not answer ok")
+        status, body = http_get(port, "/")
+        if status != 200 or b"Hybrid search trace" not in body:
+            fail("the viewer page is not served")
+        status, body = http_get(port, "/api/queries")
+        if status != 200 or len(json.loads(body)) != query_count:
+            fail("api/queries does not list every query")
+        status, body = http_get(port, "/api/stats")
+        stats = json.loads(body)
+        if (status != 200 or stats["docs"] != len(docs) or stats["nprobe"] != NPROBE or
+                stats["engine_commit"] != engine_head):
+            fail("api/stats does not match the corpus and engine")
+        status, body = http_get(port, "/api/trace?id=0&k=10")
+        if status != 200:
+            fail("api/trace did not answer 200")
+        with open(os.path.join(trace_dir, "q0000.json"), "rb") as handle:
+            if body != handle.read():
+                fail("the live trace differs from traces/q0000.json")
+        print("server: /, /healthz, /api/queries, /api/stats and a byte-identical live trace")
+
+        errors = []
+
+        def client():
+            for _ in range(10):
+                try:
+                    code, payload = http_get(port, "/api/trace?id=3&k=10")
+                    if code != 200 or b'"rerank"' not in payload:
+                        errors.append(code)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(str(exc))
+
+        threads = [threading.Thread(target=client) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            fail(f"concurrent requests failed: {errors[:3]}")
+        print("server: 40 concurrent requests answered 200")
+    finally:
+        server.send_signal(signal.SIGTERM)
+        try:
+            code = server.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            fail("the server did not stop on SIGTERM")
+        if code != 0:
+            fail(f"the server exited with {code}")
+
+    # --- ivfpq_topk itself, re-run on 3 queries -----------------------------
+    result = subprocess.run(
+        [args.topk, "--index", os.path.join(data, "index.ivfpq"),
+         "--queries", os.path.join(data, "queries.vset"),
+         "--vectors", os.path.join(data, "vectors.vset"),
+         "--k", str(TOOL_K), "--nprobe", str(NPROBE), "--limit-queries", "3"],
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(f"ivfpq_topk failed: {result.stderr}")
+    topk_keys, rows = parse_tool_output(result.stdout)
+    if len(rows) != 3 * TOOL_K:
+        fail(f"ivfpq_topk printed {len(rows)} rows, expected {3 * TOOL_K}")
+    if topk_keys.get("topk.k") != str(TOOL_K) or topk_keys.get("topk.nprobe") != str(NPROBE):
+        fail(f"ivfpq_topk keys are wrong: {topk_keys.get('topk.k')}, "
+             f"{topk_keys.get('topk.nprobe')}")
+    for query in range(3):
+        block = [row for row in rows if row[0] == query]
+        if [row[1] for row in block] != list(range(1, TOOL_K + 1)):
+            fail(f"ivfpq_topk query {query}: ranks are not 1..{TOOL_K}")
+        if len({row[2] for row in block}) != TOOL_K:
+            fail(f"ivfpq_topk query {query}: an id repeats")
+        order = sorted(range(TOOL_K), key=lambda i: (block[i][3], block[i][2]))
+        if order != list(range(TOOL_K)):
+            fail(f"ivfpq_topk query {query}: rows are not ordered by (adc, id)")
+        ids = np.array([row[2] for row in block], dtype=np.int64)
+        exact = np.cumsum((embeddings[ids] - query_embeddings[query]) ** 2,
+                          axis=1, dtype=np.float32)[:, -1]
+        if np.abs(exact - np.array([row[4] for row in block])).max() > 2e-6:
+            fail(f"ivfpq_topk query {query}: exact distances do not match numpy")
+        saved = tool_lists[query]
+        if ([(row[2], row[3], row[4]) for row in block] !=
+                [(row[1], row[2], row[3]) for row in saved]):
+            fail(f"ivfpq_topk query {query}: a fresh run differs from {tool_path}")
+    print(f"ivfpq_topk: {len(rows)} rows on 3 queries, ascending (ADC, id), exact "
+          "distances match, same rows as the saved file")
+
+    print("PASS: make check")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

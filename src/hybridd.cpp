@@ -1,0 +1,612 @@
+// The demo server: one page, one trace endpoint, one thread pool.
+//
+//   GET /                     the one-page viewer (web/index.html)
+//   GET /api/queries          the query ids, titles and texts
+//   GET /api/trace?id=N&k=10  the live trace for query N
+//   GET /api/stats            corpus, engine tool, index and pool counters
+//   GET /bench.json           the measured numbers, if `make bench` ran
+//   GET /healthz              "ok"
+//
+// A trace is computed per request through the same `HybridIndex::search` and
+// `trace_json` the benchmark uses: BM25, the saved vector list from
+// `ivfpq_topk`, RRF, exact re-rank over the saved embeddings, JSON. The load
+// test measures that path; the vector list itself is the engine tool's
+// output, run once by `make vector`.
+//
+// Concurrency is a fixed pool: `--threads` workers, each with its own BM25
+// score array. Accepted connections wait in one queue; a worker serves a
+// whole keep-alive connection before taking the next.
+#include <arpa/inet.h>
+#include <cctype>
+#include <cerrno>
+#include <ctime>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "hybrid.h"
+#include "json.h"
+
+namespace {
+
+using namespace hst;
+
+constexpr size_t kErrorCap = 512;
+constexpr size_t kMaxHeaderBytes = 16384;
+
+volatile sig_atomic_t g_stop = 0;
+
+void handle_signal(int) { g_stop = 1; }
+
+uint64_t now_ns() {
+  struct timespec ts {};
+  ::clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull +
+         static_cast<uint64_t>(ts.tv_nsec);
+}
+
+struct Args {
+  std::string docs = "data/docs.tsv";
+  std::string queries = "data/queries.tsv";
+  std::string embeddings = "data/embeddings.npy";
+  std::string query_embeddings = "data/query_embeddings.npy";
+  std::string vector_topk = "data/vector_top100.tsv";
+  std::string groundtruth = "data/groundtruth.tsv";
+  std::string web = "web/index.html";
+  std::string bench = "bench/bench.json";
+  uint32_t port = 8080;
+  uint32_t threads = 4;
+  uint32_t k = 10;
+  uint32_t depth = 100;
+  bool help = false;
+};
+
+void print_usage(const char* program) {
+  std::printf(
+      "usage: %s [--docs FILE] [--queries FILE] [--embeddings FILE]\n"
+      "          [--query-embeddings FILE] [--vector-topk FILE] [--groundtruth FILE]\n"
+      "          [--web FILE] [--bench FILE]\n"
+      "          [--port 8080] [--threads 4] [--k 10] [--depth 100]\n"
+      "\n"
+      "Serves the viewer at / and a live trace at /api/trace?id=N. --port 0\n"
+      "binds an ephemeral port and prints the one it got.\n",
+      program);
+}
+
+bool parse_u32(const char* text, uint32_t* out) noexcept {
+  if (text == nullptr || text[0] == '\0' || text[0] == '-') {
+    return false;
+  }
+  char* end = nullptr;
+  const unsigned long value = std::strtoul(text, &end, 10);
+  if (end == text || *end != '\0' || value > 0xFFFFFFFFul) {
+    return false;
+  }
+  *out = static_cast<uint32_t>(value);
+  return true;
+}
+
+bool parse_args(int argc, char** argv, Args* out, char* err, size_t err_cap) {
+  for (int i = 1; i < argc; ++i) {
+    const char* arg = argv[i];
+    const char* value = nullptr;
+    const auto take = [&]() -> bool {
+      if (i + 1 >= argc) {
+        std::snprintf(err, err_cap, "%s requires a value", arg);
+        return false;
+      }
+      value = argv[++i];
+      return true;
+    };
+    if (std::strcmp(arg, "--help") == 0 || std::strcmp(arg, "-h") == 0) {
+      out->help = true;
+      return true;
+    }
+    if (std::strcmp(arg, "--docs") == 0) {
+      if (!take()) return false;
+      out->docs = value;
+    } else if (std::strcmp(arg, "--queries") == 0) {
+      if (!take()) return false;
+      out->queries = value;
+    } else if (std::strcmp(arg, "--embeddings") == 0) {
+      if (!take()) return false;
+      out->embeddings = value;
+    } else if (std::strcmp(arg, "--query-embeddings") == 0) {
+      if (!take()) return false;
+      out->query_embeddings = value;
+    } else if (std::strcmp(arg, "--vector-topk") == 0) {
+      if (!take()) return false;
+      out->vector_topk = value;
+    } else if (std::strcmp(arg, "--groundtruth") == 0) {
+      if (!take()) return false;
+      out->groundtruth = value;
+    } else if (std::strcmp(arg, "--web") == 0) {
+      if (!take()) return false;
+      out->web = value;
+    } else if (std::strcmp(arg, "--bench") == 0) {
+      if (!take()) return false;
+      out->bench = value;
+    } else if (std::strcmp(arg, "--port") == 0) {
+      if (!take() || !parse_u32(value, &out->port) || out->port > 65535) {
+        std::snprintf(err, err_cap, "--port must be in 0..65535");
+        return false;
+      }
+    } else if (std::strcmp(arg, "--threads") == 0) {
+      if (!take() || !parse_u32(value, &out->threads) || out->threads == 0 ||
+          out->threads > 64) {
+        std::snprintf(err, err_cap, "--threads must be in 1..64");
+        return false;
+      }
+    } else if (std::strcmp(arg, "--k") == 0) {
+      if (!take() || !parse_u32(value, &out->k) || out->k == 0 || out->k > 100) {
+        std::snprintf(err, err_cap, "--k must be in 1..100");
+        return false;
+      }
+    } else if (std::strcmp(arg, "--depth") == 0) {
+      if (!take() || !parse_u32(value, &out->depth) || out->depth == 0 ||
+          out->depth > 100) {
+        std::snprintf(err, err_cap, "--depth must be in 1..100");
+        return false;
+      }
+    } else {
+      std::snprintf(err, err_cap, "unknown flag '%s'", arg);
+      return false;
+    }
+  }
+  if (out->k > out->depth) {
+    std::snprintf(err, err_cap, "--k must not exceed --depth");
+    return false;
+  }
+  return true;
+}
+
+bool read_text(const std::string& path, std::string* out) {
+  std::FILE* file = std::fopen(path.c_str(), "rb");
+  if (file == nullptr) {
+    return false;
+  }
+  out->clear();
+  char buffer[8192];
+  size_t got = 0;
+  while ((got = std::fread(buffer, 1, sizeof(buffer), file)) > 0) {
+    out->append(buffer, got);
+  }
+  std::fclose(file);
+  return true;
+}
+
+struct Server {
+  HybridIndex* index = nullptr;
+  Config config;
+  std::vector<HybridIndex::Worker>* workers = nullptr;
+  std::string web_html;
+  std::string bench_path;
+  std::string queries_json;
+  int listen_fd = -1;
+  uint32_t threads = 0;
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::deque<int> pending;
+  bool stopping = false;
+};
+
+struct WorkerArg {
+  Server* server = nullptr;
+  uint32_t lane = 0;
+};
+
+std::string response(int status, const char* reason, const char* type,
+                     const std::string& body, bool keep_alive) {
+  char head[512];
+  std::snprintf(head, sizeof(head),
+                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                "Connection: %s\r\nCache-Control: no-store\r\n\r\n",
+                status, reason, type, body.size(), keep_alive ? "keep-alive" : "close");
+  std::string out = head;
+  out += body;
+  return out;
+}
+
+bool send_all(int fd, const std::string& data) {
+  size_t sent = 0;
+  while (sent < data.size()) {
+    const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+    if (n <= 0) {
+      if (n < 0 && errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+std::string param(const std::string& query, const char* name) {
+  const std::string key = std::string(name) + "=";
+  size_t start = 0;
+  while (start < query.size()) {
+    size_t end = query.find('&', start);
+    if (end == std::string::npos) {
+      end = query.size();
+    }
+    if (query.compare(start, key.size(), key) == 0) {
+      return query.substr(start + key.size(), end - start - key.size());
+    }
+    start = end + 1;
+  }
+  return std::string();
+}
+
+std::string stats_json(Server& server) {
+  const HybridIndex& index = *server.index;
+  Json json;
+  json.begin_object();
+  json.key("docs");
+  json.u64(index.documents().size());
+  json.key("queries");
+  json.u64(index.queries().size());
+  json.key("vocab");
+  json.u64(index.bm25().vocab());
+  json.key("avg_tokens");
+  json.num(index.bm25().avg_len());
+  json.key("dim");
+  json.u64(index.dim());
+  json.key("nlist");
+  json.u64(index.index_nlist());
+  json.key("m");
+  json.u64(index.index_m());
+  json.key("kpq");
+  json.u64(index.index_kpq());
+  json.key("index_bytes");
+  json.u64(index.tool_index_bytes());
+  json.key("nprobe");
+  json.u64(index.nprobe());
+  json.key("engine_commit");
+  json.str(index.engine_commit());
+  json.key("tool");
+  json.str("ivfpq_topk");
+  json.key("tool_rows");
+  json.u64(index.tool_rows());
+  json.key("tool_total_ms");
+  json.num(index.tool_total_ms());
+  json.key("threads");
+  json.u64(server.threads);
+  json.key("k");
+  json.u64(server.config.k);
+  json.key("depth");
+  json.u64(server.config.depth);
+  json.key("rrf_k");
+  json.num(server.config.rrf_k);
+  json.key("bm25_k1");
+  json.num(server.config.bm25.k1);
+  json.key("bm25_b");
+  json.num(server.config.bm25.b);
+  json.end_object();
+  return json.text();
+}
+
+void serve_connection(Server& server, HybridIndex::Worker& worker, int fd) {
+  std::string buffer;
+  char chunk[4096];
+  for (;;) {
+    size_t header_end = buffer.find("\r\n\r\n");
+    while (header_end == std::string::npos) {
+      if (buffer.size() > kMaxHeaderBytes) {
+        send_all(fd, response(400, "Bad Request", "application/json",
+                              "{\"error\":\"header too large\"}", false));
+        return;
+      }
+      struct pollfd pfd{fd, POLLIN, 0};
+      const int ready = ::poll(&pfd, 1, 500);
+      if (ready == 0) {
+        if (g_stop != 0) {
+          return;
+        }
+        continue;
+      }
+      if (ready < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        return;
+      }
+      const ssize_t got = ::recv(fd, chunk, sizeof(chunk), 0);
+      if (got <= 0) {
+        return;
+      }
+      buffer.append(chunk, static_cast<size_t>(got));
+      header_end = buffer.find("\r\n\r\n");
+    }
+
+    const std::string header = buffer.substr(0, header_end);
+    buffer.erase(0, header_end + 4);
+    const size_t line_end = header.find("\r\n");
+    const std::string request_line = header.substr(0, line_end);
+    bool keep_alive = true;
+    std::string lowered = header;
+    for (char& c : lowered) {
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (lowered.find("connection: close") != std::string::npos) {
+      keep_alive = false;
+    }
+
+    const size_t first_space = request_line.find(' ');
+    const size_t second_space =
+        first_space == std::string::npos ? std::string::npos
+                                         : request_line.find(' ', first_space + 1);
+    if (first_space == std::string::npos || second_space == std::string::npos ||
+        request_line.compare(0, first_space, "GET") != 0) {
+      send_all(fd, response(400, "Bad Request", "application/json",
+                            "{\"error\":\"only GET is supported\"}", false));
+      return;
+    }
+    std::string target =
+        request_line.substr(first_space + 1, second_space - first_space - 1);
+    std::string query;
+    const size_t question = target.find('?');
+    if (question != std::string::npos) {
+      query = target.substr(question + 1);
+      target = target.substr(0, question);
+    }
+
+    std::string body;
+    const char* type = "application/json";
+    int status = 200;
+    const char* reason = "OK";
+    if (target == "/") {
+      body = server.web_html;
+      type = "text/html; charset=utf-8";
+    } else if (target == "/healthz") {
+      body = "ok\n";
+      type = "text/plain; charset=utf-8";
+    } else if (target == "/api/queries") {
+      body = server.queries_json;
+    } else if (target == "/api/stats") {
+      body = stats_json(server);
+    } else if (target == "/bench.json") {
+      if (!read_text(server.bench_path, &body)) {
+        status = 404;
+        reason = "Not Found";
+        body = "{\"error\":\"bench.json is missing; run make bench\"}";
+      }
+    } else if (target == "/api/trace") {
+      const std::string id_text = param(query, "id");
+      const std::string k_text = param(query, "k");
+      uint32_t id = 0;
+      uint32_t k = server.config.k;
+      if (id_text.empty() || !parse_u32(id_text.c_str(), &id)) {
+        status = 400;
+        reason = "Bad Request";
+        body = "{\"error\":\"id is required\"}";
+      } else if (!k_text.empty() && (!parse_u32(k_text.c_str(), &k) || k == 0 ||
+                                     k > server.config.depth)) {
+        status = 400;
+        reason = "Bad Request";
+        body = "{\"error\":\"k must be in 1..depth\"}";
+      } else if (id >= server.index->queries().size()) {
+        status = 404;
+        reason = "Not Found";
+        body = "{\"error\":\"no such query\"}";
+      } else {
+        Config config = server.config;
+        config.k = k;
+        Result result;
+        char err[kErrorCap] = {};
+        if (!server.index->search(id, config, &worker, &result, err, sizeof(err))) {
+          status = 500;
+          reason = "Internal Server Error";
+          body = std::string("{\"error\":\"") + err + "\"}";
+        } else {
+          body = server.index->trace_json(id, config, result);
+        }
+      }
+    } else {
+      status = 404;
+      reason = "Not Found";
+      body = "{\"error\":\"not found\"}";
+    }
+
+    if (!send_all(fd, response(status, reason, type, body, keep_alive))) {
+      return;
+    }
+    if (!keep_alive) {
+      return;
+    }
+  }
+}
+
+void* worker_main(void* raw) {
+  WorkerArg* arg = static_cast<WorkerArg*>(raw);
+  Server& server = *arg->server;
+  HybridIndex::Worker& worker = (*server.workers)[arg->lane];
+  for (;;) {
+    int fd = -1;
+    {
+      std::unique_lock<std::mutex> lock(server.mutex);
+      server.cv.wait(lock, [&server] { return server.stopping || !server.pending.empty(); });
+      if (server.pending.empty()) {
+        if (server.stopping) {
+          return nullptr;
+        }
+        continue;
+      }
+      fd = server.pending.front();
+      server.pending.pop_front();
+    }
+    serve_connection(server, worker, fd);
+    ::close(fd);
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  Args args;
+  char err[kErrorCap] = {};
+  if (!parse_args(argc, argv, &args, err, sizeof(err))) {
+    std::fprintf(stderr, "error: %s\n", err);
+    print_usage(argv[0]);
+    return 2;
+  }
+  if (args.help) {
+    print_usage(argv[0]);
+    return 0;
+  }
+
+  std::printf("tool=hybridd\n");
+  HybridIndex index;
+  const uint64_t open_started = now_ns();
+  if (!index.open(args.docs, args.queries, args.embeddings, args.query_embeddings,
+                  args.vector_topk, args.groundtruth, err, sizeof(err))) {
+    std::fprintf(stderr, "error: %s\n", err);
+    return 2;
+  }
+  const double open_ms = static_cast<double>(now_ns() - open_started) / 1e6;
+  if (args.depth > index.tool_k()) {
+    std::fprintf(stderr, "error: depth %u exceeds the engine tool's top-k %u\n", args.depth,
+                 index.tool_k());
+    return 2;
+  }
+
+  Server server;
+  server.index = &index;
+  server.config.k = args.k;
+  server.config.depth = args.depth;
+  server.threads = args.threads;
+  server.bench_path = args.bench;
+  std::vector<HybridIndex::Worker> workers(args.threads);
+  server.workers = &workers;
+  for (uint32_t lane = 0; lane < args.threads; ++lane) {
+    if (!index.make_worker(&workers[lane], err, sizeof(err))) {
+      std::fprintf(stderr, "error: %s\n", err);
+      return 2;
+    }
+  }
+  if (!read_text(args.web, &server.web_html)) {
+    std::fprintf(stderr, "error: cannot read %s\n", args.web.c_str());
+    return 2;
+  }
+
+  Json queries;
+  queries.begin_array();
+  for (const Query& query : index.queries()) {
+    queries.begin_object();
+    queries.key("id");
+    queries.u64(query.id);
+    queries.key("title");
+    queries.str(query.title);
+    queries.key("text");
+    queries.str(query.text);
+    queries.end_object();
+  }
+  queries.end_array();
+  server.queries_json = queries.text();
+
+  const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (listen_fd < 0) {
+    std::fprintf(stderr, "error: socket: %s\n", std::strerror(errno));
+    return 2;
+  }
+  int reuse = 1;
+  ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(static_cast<uint16_t>(args.port));
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    std::fprintf(stderr, "error: bind 127.0.0.1:%u: %s\n", args.port, std::strerror(errno));
+    return 2;
+  }
+  if (::listen(listen_fd, 128) != 0) {
+    std::fprintf(stderr, "error: listen: %s\n", std::strerror(errno));
+    return 2;
+  }
+  socklen_t address_bytes = sizeof(address);
+  ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&address), &address_bytes);
+  const uint32_t port = ntohs(address.sin_port);
+  server.listen_fd = listen_fd;
+
+  std::printf("corpus.docs=%llu\n", static_cast<unsigned long long>(index.documents().size()));
+  std::printf("corpus.vocab=%llu\n", static_cast<unsigned long long>(index.bm25().vocab()));
+  std::printf("corpus.avg_tokens=%.3f\n", index.bm25().avg_len());
+  std::printf("engine.commit=%s\n", index.engine_commit().c_str());
+  std::printf("engine.nprobe=%u\n", index.nprobe());
+  std::printf("index.dim=%u\n", index.dim());
+  std::printf("index.nlist=%llu\n", static_cast<unsigned long long>(index.index_nlist()));
+  std::printf("index.m=%llu\n", static_cast<unsigned long long>(index.index_m()));
+  std::printf("index.kpq=%llu\n", static_cast<unsigned long long>(index.index_kpq()));
+  std::printf("index.bytes=%llu\n", static_cast<unsigned long long>(index.tool_index_bytes()));
+  std::printf("index.open_ms=%.3f\n", open_ms);
+  std::printf("server.threads=%u\n", args.threads);
+  std::printf("server.depth=%u\n", args.depth);
+  std::printf("server.port=%u\n", port);
+  std::printf("server.url=http://127.0.0.1:%u/\n", port);
+  std::printf("server.ready=1\n");
+  std::fflush(stdout);
+
+  struct sigaction action {};
+  action.sa_handler = handle_signal;
+  ::sigaction(SIGINT, &action, nullptr);
+  ::sigaction(SIGTERM, &action, nullptr);
+
+  std::vector<pthread_t> threads(args.threads);
+  std::vector<WorkerArg> worker_args(args.threads);
+  for (uint32_t lane = 0; lane < args.threads; ++lane) {
+    worker_args[lane].server = &server;
+    worker_args[lane].lane = lane;
+    if (::pthread_create(&threads[lane], nullptr, worker_main, &worker_args[lane]) != 0) {
+      std::fprintf(stderr, "error: cannot create worker %u\n", lane);
+      return 2;
+    }
+  }
+
+  while (g_stop == 0) {
+    struct pollfd pfd{listen_fd, POLLIN, 0};
+    const int ready = ::poll(&pfd, 1, 200);
+    if (ready <= 0) {
+      continue;
+    }
+    const int fd = ::accept(listen_fd, nullptr, nullptr);
+    if (fd < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    {
+      std::lock_guard<std::mutex> lock(server.mutex);
+      if (server.pending.size() >= 256) {
+        ::close(fd);
+        continue;
+      }
+      server.pending.push_back(fd);
+    }
+    server.cv.notify_one();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(server.mutex);
+    server.stopping = true;
+  }
+  server.cv.notify_all();
+  ::close(listen_fd);
+  for (uint32_t lane = 0; lane < args.threads; ++lane) {
+    ::pthread_join(threads[lane], nullptr);
+  }
+  std::printf("server.stopped=1\n");
+  return 0;
+}

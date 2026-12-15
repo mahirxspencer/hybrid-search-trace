@@ -1,0 +1,11 @@
+# Built and downloaded artifacts (make data, bench, load, check)
+data/
+build/
+check/
+traces/
+bench/
+
+# Python and local tooling
+__pycache__/
+*.pyc
+.freebuff/

@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hybrid search trace</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0d1117;
+    --panel: #161b22;
+    --panel-2: #1c2129;
+    --line: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #79c0ff;
+    --bm25: #f0883e;
+    --vector: #a371f7;
+    --rrf: #3fb950;
+    --rerank: #ff7b72;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    padding: 18px 22px 14px;
+    border-bottom: 1px solid var(--line);
+    background: linear-gradient(180deg, #11161d, #0d1117);
+  }
+  h1 { margin: 0 0 4px; font-size: 20px; letter-spacing: 0.2px; }
+  h1 span { color: var(--accent); }
+  .sub { color: var(--muted); font-size: 12px; }
+  #stats { margin-top: 6px; color: var(--muted); font-size: 12.5px; }
+  #metrics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .badge {
+    border: 1px solid var(--line);
+    background: var(--panel);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .badge b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .badge.bm25 b { color: var(--bm25); }
+  .badge.vector b { color: var(--vector); }
+  .badge.rrf b { color: var(--rrf); }
+  .badge.rerank b { color: var(--rerank); }
+  main {
+    display: grid;
+    grid-template-columns: 290px minmax(0, 1fr);
+    gap: 0;
+    min-height: calc(100vh - 130px);
+  }
+  aside {
+    border-right: 1px solid var(--line);
+    padding: 14px;
+    background: #0f141b;
+  }
+  aside input {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    margin-bottom: 10px;
+  }
+  #queries { list-style: none; margin: 0; padding: 0; max-height: calc(100vh - 220px); overflow: auto; }
+  #queries li {
+    padding: 8px 9px;
+    border-radius: 7px;
+    cursor: pointer;
+    border: 1px solid transparent;
+  }
+  #queries li:hover { background: var(--panel); }
+  #queries li.active { background: #1f6feb26; border-color: #1f6feb66; }
+  #queries .qtitle { font-weight: 600; font-size: 13px; }
+  #queries .qtext { color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  section { padding: 16px 18px 28px; min-width: 0; }
+  #query-head { margin-bottom: 12px; }
+  #query-head h2 { margin: 0 0 4px; font-size: 16px; }
+  #query-head p { margin: 0 0 8px; color: #c9d1d9; }
+  .chips { display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip {
+    font-size: 11px;
+    color: var(--muted);
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    padding: 2px 8px;
+    background: var(--panel);
+  }
+  .columns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .col { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .col h3 {
+    margin: 0;
+    padding: 9px 11px;
+    font-size: 12px;
+    letter-spacing: 0.3px;
+    text-transform: uppercase;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+  }
+  .col.bm25 h3 { color: var(--bm25); }
+  .col.vector h3 { color: var(--vector); }
+  .col.rrf h3 { color: var(--rrf); }
+  .col.rerank h3 { color: var(--rerank); }
+  .col ol { list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow: auto; }
+  .col li {
+    display: grid;
+    grid-template-columns: 2.4em minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: baseline;
+    padding: 6px 9px;
+    border-bottom: 1px solid #21262d;
+    cursor: pointer;
+  }
+  .col li:hover { background: var(--panel-2); }
+  .col li.selected { background: #1f6feb33; box-shadow: inset 2px 0 0 var(--accent); }
+  .rank { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .doc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .num { color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+  .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-left: 6px; }
+  .tag { font-size: 10px; border-radius: 4px; padding: 0 4px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.b { color: var(--bm25); }
+  .tag.v { color: var(--vector); }
+  .tag.r { color: var(--rrf); }
+  #detail {
+    margin-top: 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--panel);
+    padding: 14px 16px;
+    min-height: 120px;
+  }
+  #detail h3 { margin: 0 0 2px; font-size: 15px; }
+  #detail .why { color: #c9d1d9; margin: 8px 0 12px; }
+  .detail-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 16px; }
+  table { border-collapse: collapse; width: 100%; font-size: 12px; }
+  th, td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #21262d; }
+  th { color: var(--muted); font-weight: 500; }
+  td.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 12.5px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); }
+  @media (max-width: 1350px) {
+    .columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 1000px) {
+    main { grid-template-columns: 1fr; }
+    aside { border-right: 0; border-bottom: 1px solid var(--line); }
+    #queries { max-height: 220px; }
+    .detail-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 700px) {
+    .columns { grid-template-columns: 1fr; }
+    .col ol { max-height: 300px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Hybrid search trace <span>BM25 + ivfpq_topk + RRF + exact re-rank</span></h1>
+  <div class="sub">One trace per query: both candidate lists, the fusion arithmetic, the fused order and the order after exact re-ranking.</div>
+  <div id="stats">loading…</div>
+  <div id="metrics"></div>
+</header>
+<main>
+  <aside>
+    <input id="filter" type="search" placeholder="Filter queries" autocomplete="off">
+    <ol id="queries"></ol>
+  </aside>
+  <section>
+    <div id="query-head"></div>
+    <div class="columns">
+      <div class="col bm25">
+        <h3><span>BM25</span><span class="num" id="count-bm25">top 100</span></h3>
+        <ol id="bm25"></ol>
+      </div>
+      <div class="col vector">
+        <h3><span>IVF-PQ</span><span class="num" id="count-vector">top 100</span></h3>
+        <ol id="vector"></ol>
+      </div>
+      <div class="col rrf">
+        <h3><span>RRF fused</span><span class="num" id="count-rrf">all</span></h3>
+        <ol id="rrf"></ol>
+      </div>
+      <div class="col rerank">
+        <h3><span>Exact re-rank</span><span class="num" id="count-rerank">all</span></h3>
+        <ol id="rerank"></ol>
+      </div>
+    </div>
+    <div id="detail"><span class="empty">Select a document to see why it ranked where it did.</span></div>
+  </section>
+</main>
+<script>
+"use strict";
+
+const state = { queries: [], trace: null, selected: null, bench: null, stats: null, rrfByDoc: null };
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function fixed(value, digits) {
+  return Number(value).toFixed(digits);
+}
+
+async function getJson(url) {
+  const reply = await fetch(url, { cache: "no-store" });
+  if (!reply.ok) throw new Error(url + " -> " + reply.status);
+  return reply.json();
+}
+
+function renderStats(stats) {
+  state.stats = stats;
+  const mb = (stats.index_bytes / (1024 * 1024)).toFixed(1);
+  document.getElementById("stats").textContent =
+    stats.docs.toLocaleString() + " documents · " +
+    stats.vocab.toLocaleString() + " terms · " +
+    stats.avg_tokens.toFixed(1) + " tokens/doc · " +
+    "dim " + stats.dim + " · IVF-PQ nlist " + stats.nlist + ", m " + stats.m +
+    ", kpq " + stats.kpq + ", nprobe " + stats.nprobe + " · index " + mb + " MB · " +
+    "engine " + stats.engine_commit.slice(0, 7) + " · " + stats.threads + " server threads";
+}
+
+function renderMetrics() {
+  const box = document.getElementById("metrics");
+  box.replaceChildren();
+  if (!state.bench) {
+    box.append(el("span", "badge", "Run make bench for the measured Recall@10 and QPS."));
+    return;
+  }
+  const methods = state.bench.methods;
+  const rows = [
+    ["bm25", "BM25"],
+    ["vector", "IVF-PQ (tool)"],
+    ["rrf", "RRF fused"],
+    ["rerank", "Exact re-rank"],
+  ];
+  for (const [key, label] of rows) {
+    const method = methods[key];
+    const badge = el("span", "badge " + key);
+    badge.append(label + "  Recall@10 ");
+    badge.append(el("b", null, fixed(method.recall_at_k, 3)));
+    if (method.qps) {
+      badge.append("  ·  ");
+      badge.append(el("b", null, Math.round(method.qps).toLocaleString()));
+      badge.append(" QPS");
+    }
+    box.append(badge);
+  }
+  const note = el("span", "badge");
+  note.append("nprobe " + state.bench.nprobe + " · depth " + state.bench.depth +
+              " · " + state.bench.queries + " queries · engine " +
+              state.bench.engine.commit.slice(0, 7));
+  box.append(note);
+}
+
+function renderQueryList() {
+  const list = document.getElementById("queries");
+  const filter = document.getElementById("filter").value.trim().toLowerCase();
+  list.replaceChildren();
+  for (const query of state.queries) {
+    if (filter && !(query.title + " " + query.text).toLowerCase().includes(filter)) continue;
+    const item = el("li");
+    item.dataset.id = query.id;
+    item.append(el("div", "qtitle", query.title));
+    item.append(el("div", "qtext", query.text));
+    item.addEventListener("click", () => selectQuery(query.id));
+    if (state.trace && state.trace.query.id === query.id) item.classList.add("active");
+    list.append(item);
+  }
+}
+
+async function selectQuery(id) {
+  const trace = await getJson("/api/trace?id=" + id + "&k=10");
+  state.trace = trace;
+  state.selected = null;
+  state.rrfByDoc = new Map(trace.rrf.hits.map((hit) => [hit.doc, hit]));
+  for (const item of document.querySelectorAll("#queries li")) {
+    item.classList.toggle("active", Number(item.dataset.id) === id);
+  }
+  renderQueryHead();
+  renderColumns();
+  renderDetail();
+}
+
+function renderQueryHead() {
+  const trace = state.trace;
+  const head = document.getElementById("query-head");
+  head.replaceChildren();
+  head.append(el("h2", null, trace.query.title));
+  head.append(el("p", null, trace.query.text));
+  const chips = el("div", "chips");
+  for (const term of trace.query.terms) chips.append(el("span", "chip", term));
+  head.append(chips);
+}
+
+function renderColumns() {
+  const trace = state.trace;
+  const fill = (id, hits, kind) => {
+    const list = document.getElementById(id);
+    list.replaceChildren();
+    for (const hit of hits) {
+      const item = el("li");
+      item.dataset.doc = hit.doc;
+      item.append(el("span", "rank", hit.rank));
+      const title = el("span", "doc", hit.title);
+      if (kind === "rrf") {
+        const tags = el("span", "tags");
+        if (hit.bm25) tags.append(el("span", "tag b", "B" + hit.bm25.rank));
+        if (hit.vector) tags.append(el("span", "tag v", "V" + hit.vector.rank));
+        title.append(tags);
+      } else if (kind === "rerank") {
+        const tags = el("span", "tags");
+        tags.append(el("span", "tag r", "RRF " + hit.rrf_rank));
+        if (hit.rank <= trace.params.k) tags.append(el("span", "tag", "final"));
+        title.append(tags);
+      }
+      item.append(title);
+      const value = kind === "bm25" ? hit.score
+        : kind === "vector" ? hit.adc
+        : kind === "rrf" ? hit.score
+        : hit.exact;
+      const digits = kind === "rrf" ? 4 : 4;
+      item.append(el("span", "num", fixed(value, digits)));
+      item.addEventListener("click", () => selectDoc(hit.doc));
+      if (state.selected === hit.doc) item.classList.add("selected");
+      list.append(item);
+    }
+  };
+  fill("bm25", trace.bm25.hits, "bm25");
+  fill("vector", trace.vector.hits, "vector");
+  fill("rrf", trace.rrf.hits, "rrf");
+  fill("rerank", trace.rerank.hits, "rerank");
+  document.getElementById("count-bm25").textContent = "top " + trace.bm25.hits.length;
+  document.getElementById("count-vector").textContent = "top " + trace.vector.hits.length;
+  document.getElementById("count-rrf").textContent = trace.rrf.hits.length + " in union";
+  document.getElementById("count-rerank").textContent = trace.rerank.hits.length + " in union";
+}
+
+function selectDoc(doc) {
+  state.selected = doc;
+  for (const item of document.querySelectorAll(".col li")) {
+    item.classList.toggle("selected", Number(item.dataset.doc) === doc);
+  }
+  renderDetail();
+}
+
+function renderDetail() {
+  const box = document.getElementById("detail");
+  box.replaceChildren();
+  if (!state.trace || state.selected === null) {
+    box.append(el("span", "empty", "Select a document to see why it ranked where it did."));
+    return;
+  }
+  const trace = state.trace;
+  const doc = state.selected;
+  const bm = trace.bm25.hits.find((hit) => hit.doc === doc) || null;
+  const vec = trace.vector.hits.find((hit) => hit.doc === doc) || null;
+  const rrf = state.rrfByDoc.get(doc) || null;
+  const rr = trace.rerank.hits.find((hit) => hit.doc === doc) || null;
+  const title = rrf ? rrf.title : bm ? bm.title : vec ? vec.title : "document " + doc;
+
+  box.append(el("h3", null, title));
+  let subtitle = "document id " + doc;
+  if (rr) {
+    subtitle += rr.rank <= trace.params.k
+      ? " · final result " + rr.rank + " of " + trace.params.k
+      : " · exact re-rank position " + rr.rank + " (outside the final " + trace.params.k + ")";
+  }
+  box.append(el("div", "sub", subtitle));
+
+  const why = el("p", "why");
+  if (rrf) {
+    const parts = [];
+    if (rrf.bm25) parts.push("1/(60 + " + rrf.bm25.rank + ") = " + fixed(rrf.bm25.term, 6));
+    if (rrf.vector) parts.push("1/(60 + " + rrf.vector.rank + ") = " + fixed(rrf.vector.term, 6));
+    why.append("RRF score " + fixed(rrf.score, 6) + " = " + parts.join(" + ") +
+               ". Fused rank " + rrf.rank + " of " + trace.rrf.hits.length + ". ");
+    if (!rrf.bm25) why.append("BM25 did not return this document in its top 100. ");
+    if (!rrf.vector) why.append("ivfpq_topk did not return this document in its top 100. ");
+    why.append("Exact distance " + fixed(rrf.exact, 4));
+    if (rr) why.append(", so the exact re-rank moves it from RRF rank " + rr.rrf_rank +
+                       " to rank " + rr.rank + ".");
+    if (rrf.gt_rank) why.append(" It is exact vector rank " + rrf.gt_rank + ".");
+    else why.append(" It is outside the exact vector top 10.");
+  } else {
+    why.append("This document is in neither candidate list.");
+  }
+  box.append(why);
+
+  const grid = el("div", "detail-grid");
+  const left = el("div");
+  const right = el("div");
+
+  if (bm && bm.terms.length) {
+    left.append(el("div", "sub", "BM25 term contributions"));
+    const table = el("table");
+    const head = el("tr");
+    for (const label of ["term", "tf", "df", "idf", "contribution"]) head.append(el("th", null, label));
+    table.append(head);
+    for (const part of bm.terms) {
+      const row = el("tr");
+      row.append(el("td", null, part.term));
+      row.append(el("td", "n", part.tf));
+      row.append(el("td", "n", part.df));
+      row.append(el("td", "n", fixed(part.idf, 3)));
+      row.append(el("td", "n", fixed(part.contribution, 4)));
+      table.append(row);
+    }
+    left.append(table);
+  } else {
+    left.append(el("div", "sub", "This document is not in the BM25 top 100, so it has no BM25 term table."));
+  }
+
+  const kv = el("dl", "kv");
+  const add = (key, value) => { kv.append(el("dt", null, key)); kv.append(el("dd", null, value)); };
+  add("BM25 rank", bm ? bm.rank + " (score " + fixed(bm.score, 4) + ")" : "not in top 100");
+  add("Vector rank", vec ? vec.rank + " (ADC " + fixed(vec.adc, 4) + ")" : "not in top 100");
+  const exact = rrf ? rrf.exact : bm ? bm.exact : vec ? vec.exact : null;
+  if (exact !== null) add("Exact distance", fixed(exact, 4));
+  if (vec && exact !== null) add("ADC − exact", fixed(vec.adc - exact, 4));
+  if (rrf) {
+    add("RRF rank", rrf.rank + " of " + trace.rrf.hits.length + " (score " + fixed(rrf.score, 6) + ")");
+    add("Exact vector rank", rrf.gt_rank || "outside top 10");
+  }
+  if (rr) add("Re-rank position", rr.rank + " of " + trace.rerank.hits.length);
+  right.append(kv);
+  grid.append(left, right);
+  box.append(grid);
+}
+
+document.getElementById("filter").addEventListener("input", renderQueryList);
+
+(async function boot() {
+  try {
+    const [queries, stats] = await Promise.all([getJson("/api/queries"), getJson("/api/stats")]);
+    state.queries = queries;
+    renderStats(stats);
+    renderQueryList();
+    try {
+      state.bench = await getJson("/bench.json");
+    } catch (error) {
+      state.bench = null;
+    }
+    renderMetrics();
+    if (queries.length) await selectQuery(queries[0].id);
+  } catch (error) {
+    document.getElementById("stats").textContent = "Cannot load the trace: " + error.message;
+  }
+})();
+</script>
+</body>
+</html>
