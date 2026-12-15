@@ -334,8 +334,7 @@ function renderColumns() {
         : kind === "vector" ? hit.adc
         : kind === "rrf" ? hit.score
         : hit.exact;
-      const digits = kind === "rrf" ? 4 : 4;
-      item.append(el("span", "num", fixed(value, digits)));
+      item.append(el("span", "num", fixed(value, 4)));
       item.addEventListener("click", () => selectDoc(hit.doc));
       if (state.selected === hit.doc) item.classList.add("selected");
       list.append(item);
