@@ -436,12 +436,14 @@ int main(int argc, char** argv) {
 
   // The vector tool's own timing covers its query loop (ADC search plus the
   // exact distance of each retained row), over every query the tool ran.
+  // The tool ran every query in the query set, so its QPS uses that count
+  // even when --limit-queries shortened the other loops.
   const double tool_total_ms = index.tool_total_ms();
+  const double tool_queries = static_cast<double>(index.queries().size());
   const double vector_qps = tool_total_ms > 0.0
-                                ? static_cast<double>(queries) / (tool_total_ms / 1000.0)
+                                ? tool_queries / (tool_total_ms / 1000.0)
                                 : 0.0;
-  const double vector_mean_ms =
-      queries == 0 ? 0.0 : tool_total_ms / static_cast<double>(queries);
+  const double vector_mean_ms = tool_queries == 0.0 ? 0.0 : tool_total_ms / tool_queries;
 
   std::printf("\nmethod   recall@%u  qps       p50_ms   p99_ms   mean_ms\n", args.k);
   const auto row = [&](const char* name, double recall, const Timing& timing) {

@@ -5,6 +5,7 @@
 //   GET /api/trace?id=N&k=10  the live trace for query N
 //   GET /api/stats            corpus, engine tool, index and pool counters
 //   GET /bench.json           the measured numbers, if `make bench` ran
+//   GET /traces/<file>.json   a trace file written by `make bench`, if present
 //   GET /healthz              "ok"
 //
 // A trace is computed per request through the same `HybridIndex::search` and
@@ -66,6 +67,7 @@ struct Args {
   std::string groundtruth = "data/groundtruth.tsv";
   std::string web = "web/index.html";
   std::string bench = "bench/bench.json";
+  std::string traces = "traces";
   uint32_t port = 8080;
   uint32_t threads = 4;
   uint32_t k = 10;
@@ -77,7 +79,7 @@ void print_usage(const char* program) {
   std::printf(
       "usage: %s [--docs FILE] [--queries FILE] [--embeddings FILE]\n"
       "          [--query-embeddings FILE] [--vector-topk FILE] [--groundtruth FILE]\n"
-      "          [--web FILE] [--bench FILE]\n"
+      "          [--web FILE] [--bench FILE] [--traces DIR]\n"
       "          [--port 8080] [--threads 4] [--k 10] [--depth 100]\n"
       "\n"
       "Serves the viewer at / and a live trace at /api/trace?id=N. --port 0\n"
@@ -138,6 +140,9 @@ bool parse_args(int argc, char** argv, Args* out, char* err, size_t err_cap) {
     } else if (std::strcmp(arg, "--bench") == 0) {
       if (!take()) return false;
       out->bench = value;
+    } else if (std::strcmp(arg, "--traces") == 0) {
+      if (!take()) return false;
+      out->traces = value;
     } else if (std::strcmp(arg, "--port") == 0) {
       if (!take() || !parse_u32(value, &out->port) || out->port > 65535) {
         std::snprintf(err, err_cap, "--port must be in 0..65535");
@@ -193,6 +198,7 @@ struct Server {
   std::vector<HybridIndex::Worker>* workers = nullptr;
   std::string web_html;
   std::string bench_path;
+  std::string traces_dir;
   std::string queries_json;
   int listen_fd = -1;
   uint32_t threads = 0;
@@ -383,6 +389,20 @@ void serve_connection(Server& server, HybridIndex::Worker& worker, int fd) {
         reason = "Not Found";
         body = "{\"error\":\"bench.json is missing; run make bench\"}";
       }
+    } else if (target.compare(0, 8, "/traces/") == 0) {
+      // The written trace files, served as-is; the viewer tries these first
+      // and falls back to the live /api/trace when a file is absent.
+      const std::string name = target.substr(8);
+      bool safe = !name.empty() && name.size() <= 64;
+      for (size_t i = 0; safe && i < name.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(name[i]);
+        safe = std::isalnum(c) != 0 || c == '.' || c == '-';
+      }
+      if (!safe || !read_text(server.traces_dir + "/" + name, &body)) {
+        status = 404;
+        reason = "Not Found";
+        body = "{\"error\":\"no such trace file\"}";
+      }
     } else if (target == "/api/trace") {
       const std::string id_text = param(query, "id");
       const std::string k_text = param(query, "k");
@@ -488,6 +508,7 @@ int main(int argc, char** argv) {
   server.config.depth = args.depth;
   server.threads = args.threads;
   server.bench_path = args.bench;
+  server.traces_dir = args.traces;
   std::vector<HybridIndex::Worker> workers(args.threads);
   server.workers = &workers;
   for (uint32_t lane = 0; lane < args.threads; ++lane) {

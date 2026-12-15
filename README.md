@@ -124,15 +124,21 @@ documents of this re-ranked order are the final result.
 | `bm25.hits` | rank, doc, title, BM25 score, exact squared distance, term contributions |
 | `vector.hits` | rank, doc, title, ADC squared distance, exact squared distance (the tool's rows) |
 | `rrf.hits` | fused rank, doc, title, RRF score, `bm25` and `vector` rank plus the two `1/(60+rank)` terms (null when absent), exact distance, `gt_rank` |
-| `rerank.hits` | re-ranked position, doc, title, exact distance, `gt_rank`, `rrf_rank`, `rrf_score` |
+| `rerank.hits` | re-ranked position, doc, title, exact distance, `gt_rank`, `rrf_rank`, `rrf_score`, and the `bm25` and `vector` rank plus term (null when absent) |
 | `final` | the ids of the first `k` documents of the re-ranked order |
 
 Every BM25 candidate carries its exact distance and its term table (`tf`,
 `df`, `idf`, `contribution`); every vector row carries ADC and exact distance.
 `gt_rank` is the document's rank in the exact vector top-10, or 0 when absent.
-The viewer shows four columns (BM25, IVF-PQ, fused RRF, exact re-rank) and, for
-a selected document, the RRF arithmetic, the BM25 term table, the ADC distance
-versus the exact distance, and its position in both orders.
+Every row of both orders carries its RRF score and its two terms, so the
+re-ranked order can be read on its own.
+
+The viewer reads the written `traces/qNNNN.json` file when it exists and falls
+back to the live `/api/trace` otherwise; the server serves `/traces/<file>` as
+well, and the live trace is byte-identical to the file. The page shows four
+columns (BM25, IVF-PQ, fused RRF, exact re-rank) and, for a selected document,
+the RRF arithmetic, the BM25 term table, the ADC distance versus the exact
+distance, and its position in both orders.
 
 ## Measured
 
@@ -146,16 +152,17 @@ has a mean but no per-query percentiles.
 
 | order | Recall@10 | QPS | p50 ms | p99 ms | mean ms |
 |---|---:|---:|---:|---:|---:|
-| BM25 top-100 | 0.1555 | 2,761 | 0.353 | 0.937 | 0.362 |
+| BM25 top-100 | 0.1555 | 2,814 | 0.335 | 1.146 | 0.355 |
 | IVF-PQ top-100 (`ivfpq_topk`) | 0.5565 | 4,222 | — | — | 0.237 |
-| RRF fused order | 0.3550 | 1,880 | 0.504 | 1.358 | 0.532 |
-| Exact re-rank (final) | 0.8145 | 1,880 | 0.504 | 1.358 | 0.532 |
+| RRF fused order | 0.3550 | 1,833 | 0.508 | 1.383 | 0.545 |
+| Exact re-rank (final) | 0.8145 | 1,833 | 0.508 | 1.383 | 0.545 |
 
 Recall@10 is measured against the exact vector top-10. The index is 17,674,240
 bytes for 230,400,000 bytes of FP32 vectors (13.99x), with 512 lists, 48
 subquantisers, 256 centroids, 150,000 rows, 157,590 terms and 20.0 indexed
-tokens per document. QPS moves between runs on this host: in the previous run
-of the same build BM25 measured 1,475 QPS and the full pass 1,848 QPS.
+tokens per document. QPS moves between runs on this host: across three runs of
+the same build BM25 measured 1,475 to 2,814 QPS and the full pass 1,833 to
+1,880 QPS.
 
 The three orders tell the story:
 
@@ -178,17 +185,17 @@ threads, picking a random query per request:
 
 | QPS | p50 ms | p99 ms | max ms | peak RSS MB |
 |---:|---:|---:|---:|---:|
-| 1,039 | 6.755 | 18.024 | 24.920 | 321.28 |
+| 856 | 7.700 | 29.033 | 42.789 | 321.31 |
 
 That is the full `/api/trace` path: BM25 over 150,000 documents, RRF, exact
-re-rank over the union (about 200 documents per query), and the 100 KB JSON
-trace (both 100-row lists, the fused order and the re-ranked order). The
+re-rank over the union (about 200 documents per query), and the roughly 110 KB
+JSON trace (both 100-row lists, the fused order and the re-ranked order). The
 vector list is the saved `ivfpq_topk` output and is not recomputed per request;
 the engine tool's own time is the 47.4 ms in the table above. Peak RSS is the
 server's `VmHWM` and includes the 230 MB embeddings. The p99 is one run and
-moves between runs.
+moves between runs: an earlier run of the same build measured 18.0 ms.
 
-The data build, one pass, no download:
+The data build, measured steps from the logs and the manifest (no download):
 
 | step | time |
 |---|---:|
@@ -196,7 +203,12 @@ The data build, one pass, no download:
 | embed 150,000 documents (53.0 docs/s) + 200 queries | 2,828.5 s + 3.0 s |
 | prepare `.vset` files and exact Top-10 | 57.1 s |
 | train the IVF-PQ index (10 k-means + 8 PQ iterations) and pack | 528.1 s + 0.2 s |
-| **sum** | **3,652 s (about 61 min)** |
+| **sum of the steps** | **3,652 s (about 61 min)** |
+
+These are not one timed run: the prepare figure is from a re-run after
+`groundtruth.tsv` was added (the first prepare took 85.9 s), and train and pack
+are from the build log of the index that is on disk. The original
+`prepare + train + pack` shell block took 641.0 s.
 
 `make check` needs no network, no model and no dump: it builds the fixture and
 its 32-list index from `scripts/make_small.py`, then runs the whole path. From
@@ -221,8 +233,9 @@ engine) pins its first 64 ids to `ivfpq_search`'s retained checksum.
 
 ## Acceptance
 
-`make check` builds a 1,000-document synthetic fixture (about 38,000 words of
-deterministic text and 384-dimensional vectors, no network and no model),
+`make check` builds a 1,000-document synthetic fixture (36,000 words of
+deterministic text, 38,000 with titles, and 384-dimensional vectors; no
+network and no model),
 trains a 32-list index, runs `ivfpq_topk` on it, and then:
 
 - checks `vector_top100.tsv` against the tool and the engine commit: keys,
@@ -233,11 +246,13 @@ trains a 32-list index, runs `ivfpq_topk` on it, and then:
 - recomputes RRF from the trace's two lists and requires the full fused order,
   both terms and every score to match;
 - requires the re-ranked order to be the fused list sorted by exact distance,
-  `final` to be its first 10, and the ground truth and `gt_rank` to match numpy;
+  each re-ranked row's two RRF terms to match the fused row, `final` to be its
+  first 10, and the ground truth and `gt_rank` to match numpy;
 - recomputes the four Recall@10 values in `bench.json` from the traces;
 - starts the server and compares `/api/trace?id=0&k=10` byte for byte with the
-  trace file, checks `/`, `/healthz`, `/api/queries`, `/api/stats` and 40
-  concurrent requests;
+  trace file, serves the trace file from `/traces/q0000.json`, checks that
+  `k=3` keeps both orders and cuts `final` to 3, checks `/`, `/healthz`,
+  `/api/queries`, `/api/stats` and 40 concurrent requests;
 - runs `ivfpq_topk --k 100 --nprobe 8` again on 3 queries and requires 300
   rows, ascending (ADC, id), exact distances against numpy, and the same rows
   as the saved file.

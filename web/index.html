@@ -285,7 +285,14 @@ function renderQueryList() {
 }
 
 async function selectQuery(id) {
-  const trace = await getJson("/api/trace?id=" + id + "&k=10");
+  // Prefer the trace file make bench wrote; fall back to the live endpoint
+  // when no file exists yet.
+  let trace;
+  try {
+    trace = await getJson("/traces/q" + String(id).padStart(4, "0") + ".json");
+  } catch (error) {
+    trace = await getJson("/api/trace?id=" + id + "&k=10");
+  }
   state.trace = trace;
   state.selected = null;
   state.rrfByDoc = new Map(trace.rrf.hits.map((hit) => [hit.doc, hit]));

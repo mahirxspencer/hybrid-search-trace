@@ -450,6 +450,20 @@ def main(argv) -> int:
                 fail(f"query {query_id}: doc {doc} rrf_rank is wrong")
             if abs(hit["rrf_score"] - rrf_score_by_doc[doc]) > 2e-6:
                 fail(f"query {query_id}: doc {doc} rrf_score is wrong")
+            rrf_row = rrf_hits[rrf_position[doc] - 1]
+            parts = 0.0
+            for side in ("bm25", "vector"):
+                want = rrf_row[side]
+                got = hit.get(side)
+                if (want is None) != (got is None):
+                    fail(f"query {query_id}: doc {doc} re-rank row {side} term is wrong")
+                if want is not None:
+                    if (got["rank"] != want["rank"] or
+                            abs(got["term"] - want["term"]) > 1e-6):
+                        fail(f"query {query_id}: doc {doc} re-rank row {side} term is wrong")
+                    parts += got["term"]
+            if abs(parts - hit["rrf_score"]) > 2e-6:
+                fail(f"query {query_id}: doc {doc} re-rank terms do not sum to rrf_score")
         if trace["final"] != [hit["doc"] for hit in rerank[:FINAL_K]]:
             fail(f"query {query_id}: final ids are not the first {FINAL_K} re-ranked ids")
         if worst_exact > 2e-6:
@@ -505,6 +519,7 @@ def main(argv) -> int:
          "--query-embeddings", os.path.join(data, "query_embeddings.npy"),
          "--vector-topk", os.path.join(data, "vector_top100.tsv"),
          "--groundtruth", os.path.join(data, "groundtruth.tsv"),
+         "--traces", trace_dir,
          "--port", "0", "--threads", "4"],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     port = None
@@ -534,9 +549,23 @@ def main(argv) -> int:
         if status != 200:
             fail("api/trace did not answer 200")
         with open(os.path.join(trace_dir, "q0000.json"), "rb") as handle:
-            if body != handle.read():
-                fail("the live trace differs from traces/q0000.json")
-        print("server: /, /healthz, /api/queries, /api/stats and a byte-identical live trace")
+            file_bytes = handle.read()
+        if body != file_bytes:
+            fail("the live trace differs from traces/q0000.json")
+        status, body = http_get(port, "/traces/q0000.json")
+        if status != 200 or body != file_bytes:
+            fail("the written trace file is not served byte for byte")
+        status, body = http_get(port, "/api/trace?id=0&k=3")
+        if status != 200:
+            fail("api/trace with k=3 did not answer 200")
+        full = json.loads(file_bytes)
+        small = json.loads(body)
+        if (small["params"]["k"] != 3 or small["final"] != full["final"][:3] or
+                small["rrf"]["hits"] != full["rrf"]["hits"] or
+                small["rerank"]["hits"] != full["rerank"]["hits"]):
+            fail("api/trace with k=3 did not keep the lists and cut final to 3")
+        print("server: /, /healthz, /api/queries, /api/stats, the written trace file, "
+              "a byte-identical live trace and k=3")
 
         errors = []
 

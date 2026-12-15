@@ -893,6 +893,28 @@ std::string HybridIndex::trace_json(uint32_t query_id, const Config& config,
     json.u64(static_cast<uint64_t>(index + 1));
     json.key("rrf_score");
     json.num(hit.score);
+    json.key("bm25");
+    if (hit.bm25_rank == 0) {
+      json.null();
+    } else {
+      json.begin_object();
+      json.key("rank");
+      json.u64(static_cast<uint64_t>(hit.bm25_rank));
+      json.key("term");
+      json.num(hit.bm25_term);
+      json.end_object();
+    }
+    json.key("vector");
+    if (hit.vector_rank == 0) {
+      json.null();
+    } else {
+      json.begin_object();
+      json.key("rank");
+      json.u64(static_cast<uint64_t>(hit.vector_rank));
+      json.key("term");
+      json.num(hit.vector_term);
+      json.end_object();
+    }
     json.end_object();
   }
   json.end_array();
