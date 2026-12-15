@@ -211,9 +211,9 @@ are from the build log of the index that is on disk. The original
 `prepare + train + pack` shell block took 641.0 s.
 
 `make check` needs no network, no model and no dump: it builds the fixture and
-its 32-list index from `scripts/make_small.py`, then runs the whole path. From
-an empty `build/` and `check/`, with the engine tools already built, it took
-22.9 s on this machine.
+its 32-list index from `scripts/make_small.py`, then runs the whole path. On a
+fresh clone from GitHub, with the engine tools already built, it took 21.7 s on
+this machine.
 
 ## The engine tools called
 
