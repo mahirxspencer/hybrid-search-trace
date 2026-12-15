@@ -17,6 +17,10 @@ and the saved tool output, and does not trust the C++ side:
   - bench.json: every recall recomputed from the traces, and the tool timing;
   - the server: /, /healthz, /api/queries, /api/stats, /api/trace, byte identity
     with the benchmark's file, and 40 concurrent requests;
+  - the live path: /api/search through the offline helper scripts/live_stub.py,
+    where the trace's BM25, RRF, re-rank, exact top-10 and fresh ivfpq_topk
+    rows are recomputed from the same deterministic embedding, plus its k=3
+    and bad-request answers;
   - ivfpq_topk: run again on 3 queries, 300 rows, ascending (ADC, id), exact
     distances against numpy, and the same rows as the saved file.
 
@@ -27,6 +31,7 @@ the independent implementation the C++ one is checked against.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -34,7 +39,10 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections import Counter
 
@@ -133,6 +141,14 @@ def exact_topk(embeddings, query, k):
 def http_get(port, path, timeout=30):
     with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as reply:
         return reply.status, reply.read()
+
+
+def http_error_status(port, path):
+    """Returns (status, body) for a request the server is expected to reject."""
+    try:
+        return http_get(port, path)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
 
 
 def git_head(repo: str) -> str:
@@ -520,8 +536,9 @@ def main(argv) -> int:
          "--vector-topk", os.path.join(data, "vector_top100.tsv"),
          "--groundtruth", os.path.join(data, "groundtruth.tsv"),
          "--traces", trace_dir,
+         "--live-script", os.path.join(ROOT, "scripts", "live_stub.py"),
          "--port", "0", "--threads", "4"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     port = None
     try:
         for line in server.stdout:
@@ -543,8 +560,8 @@ def main(argv) -> int:
         status, body = http_get(port, "/api/stats")
         stats = json.loads(body)
         if (status != 200 or stats["docs"] != len(docs) or stats["nprobe"] != NPROBE or
-                stats["engine_commit"] != engine_head):
-            fail("api/stats does not match the corpus and engine")
+                stats["engine_commit"] != engine_head or stats.get("live") is not True):
+            fail("api/stats does not match the corpus and engine, or live search is off")
         status, body = http_get(port, "/api/trace?id=0&k=10")
         if status != 200:
             fail("api/trace did not answer 200")
@@ -586,6 +603,151 @@ def main(argv) -> int:
         if errors:
             fail(f"concurrent requests failed: {errors[:3]}")
         print("server: 40 concurrent requests answered 200")
+
+        # --- a live typed query, through the offline helper ----------------
+        stub_path = os.path.join(ROOT, "scripts", "live_stub.py")
+        stub_spec = importlib.util.spec_from_file_location("hst_live_stub", stub_path)
+        stub = importlib.util.module_from_spec(stub_spec)
+        stub_spec.loader.exec_module(stub)
+        live_text = " ".join(docs[7][2].split()[:6])
+        status, body = http_get(port, "/api/search?q=" + urllib.parse.quote(live_text))
+        if status != 200:
+            fail(f"api/search did not answer 200: {status} {body[:200]!r}")
+        live = json.loads(body)
+        if (live["format"] != "hybrid-search-trace/1" or live["query"].get("id") is not None or
+                live["query"].get("live") is not True or live["query"]["text"] != live_text or
+                live["query"]["title"] != "Live query"):
+            fail("the live trace's query block is wrong")
+        if live["query"]["terms"] != tokenize(live_text):
+            fail("the live trace's query terms are wrong")
+        if (live["params"]["k"] != FINAL_K or live["params"]["depth"] != DEPTH or
+                live["params"]["nprobe"] != NPROBE or abs(live["params"]["rrf_k"] - RRF_K) > 1e-9):
+            fail("the live trace's params are wrong")
+        live_embedding = stub.embed(live_text)[0].astype(np.float32)
+        if live["ground_truth"] != exact_topk(embeddings, live_embedding, FINAL_K):
+            fail("the live trace's ground truth differs from the exact top-10")
+
+        engine_scripts = os.path.join(os.path.abspath(args.engine), "scripts")
+        if engine_scripts not in sys.path:
+            sys.path.insert(0, engine_scripts)
+        import gen_data  # noqa: E402  (the engine's .vset writer, as in prepare.py)
+
+        with tempfile.TemporaryDirectory(prefix="hst-check-live-") as tmp:
+            query_vset = os.path.join(tmp, "query.vset")
+            gen_data.write_vector_set(query_vset, live_embedding.reshape(1, 384), normalized=True)
+            fresh = subprocess.run(
+                [args.topk, "--index", os.path.join(data, "index.ivfpq"),
+                 "--vectors", os.path.join(data, "vectors.vset"), "--queries", query_vset,
+                 "--k", str(TOOL_K), "--nprobe", str(NPROBE)], capture_output=True, text=True)
+        if fresh.returncode != 0:
+            fail(f"ivfpq_topk failed on the live query vector: {fresh.stderr}")
+        fresh_keys, fresh_rows = parse_tool_output(fresh.stdout)
+        vector_hits = live["vector"]["hits"]
+        if (len(vector_hits) == 0 or len(vector_hits) != len(fresh_rows) or
+                live["engine"]["queries"] != 1 or live["engine"]["rows"] != len(vector_hits) or
+                live["engine"]["topk_k"] != TOOL_K or live["engine"]["nprobe"] != NPROBE or
+                not live["engine"]["total_ms"] > 0.0 or
+                live["engine"]["scanned_vectors"] != int(fresh_keys["topk.scanned_vectors"]) or
+                live["engine"]["min_rows_per_query"] != int(fresh_keys["topk.min_rows_per_query"]) or
+                live["engine"]["short_queries"] != int(fresh_keys["topk.short_queries"])):
+            fail("the live trace's engine block does not describe the fresh tool run")
+        for position, (hit, row) in enumerate(zip(vector_hits, fresh_rows), start=1):
+            qid, rank, doc, adc, exact = row
+            if qid != 0 or hit["rank"] != rank or hit["rank"] != position or hit["doc"] != doc:
+                fail(f"live vector row {position} differs from the fresh ivfpq_topk run")
+            if abs(hit["adc"] - adc) > 2e-6 or abs(hit["exact"] - exact) > 2e-6:
+                fail(f"live vector row {position} distances differ from the fresh ivfpq_topk run")
+
+        # BM25 on the typed text: the whole list and its scores.
+        live_scores = bm25_scores(live_text, postings, lengths)
+        live_bm25 = live["bm25"]["hits"]
+        live_reference = top(live_scores, DEPTH)
+        if [hit["doc"] for hit in live_bm25] != [doc for doc, _ in live_reference]:
+            fail("the live BM25 list differs from the reference")
+        for hit, (_doc, score) in zip(live_bm25, live_reference):
+            if abs(hit["score"] - score) > 2e-6:
+                fail(f"live BM25 row {hit['doc']} has a wrong score")
+
+        # RRF and the exact re-rank of the live trace.
+        live_fused = {}
+        for position, hit in enumerate(live_bm25, start=1):
+            live_fused.setdefault(hit["doc"], {"bm25": None, "vector": None})["bm25"] = (
+                position, hit["score"])
+        for position, hit in enumerate(vector_hits, start=1):
+            live_fused.setdefault(hit["doc"], {"bm25": None, "vector": None})["vector"] = (
+                position, hit["adc"])
+        live_rrf_reference = []
+        for doc, entry in live_fused.items():
+            score = 0.0
+            terms = {}
+            if entry["bm25"] is not None:
+                terms["bm25"] = 1.0 / (RRF_K + entry["bm25"][0])
+                score += terms["bm25"]
+            if entry["vector"] is not None:
+                terms["vector"] = 1.0 / (RRF_K + entry["vector"][0])
+                score += terms["vector"]
+            live_rrf_reference.append((-score, doc, terms, score))
+        live_rrf_reference.sort(key=lambda item: (item[0], item[1]))
+        live_rrf = live["rrf"]["hits"]
+        if [hit["doc"] for hit in live_rrf] != [item[1] for item in live_rrf_reference]:
+            fail("the live fused order differs from the RRF reference")
+        for position, (hit, item) in enumerate(zip(live_rrf, live_rrf_reference), start=1):
+            _neg, doc, terms, score = item
+            if hit["rank"] != position or abs(hit["score"] - score) > 2e-6:
+                fail(f"live fused row {doc} has a wrong rank or score")
+            for side in ("bm25", "vector"):
+                want = terms.get(side)
+                got = hit[side]
+                if (want is None) != (got is None):
+                    fail(f"live fused row {doc} {side} term is wrong")
+                if want is not None and (got["rank"] != live_fused[doc][side][0] or
+                                         abs(got["term"] - want) > 1e-6):
+                    fail(f"live fused row {doc} {side} term is wrong")
+        live_exact = exact_for(embeddings, live_embedding, set(live_fused))
+        live_rerank = live["rerank"]["hits"]
+        if [hit["doc"] for hit in live_rerank] != sorted(
+                live_fused, key=lambda doc: (live_exact[doc], doc)):
+            fail("the live re-ranked order differs from the exact-distance order")
+        live_truth = live["ground_truth"]
+        for position, hit in enumerate(live_rerank, start=1):
+            doc = hit["doc"]
+            if hit["rank"] != position or abs(hit["exact"] - live_exact[doc]) > 2e-6:
+                fail(f"live re-rank row {doc} has a wrong rank or exact distance")
+            if hit["gt_rank"] != (live_truth.index(doc) + 1 if doc in live_truth else 0):
+                fail(f"live re-rank row {doc} has a wrong gt_rank")
+            rrf_row = live_rrf[hit["rrf_rank"] - 1]
+            if rrf_row["doc"] != doc or abs(hit["rrf_score"] - rrf_row["score"]) > 2e-6:
+                fail(f"live re-rank row {doc} has a wrong rrf_rank or rrf_score")
+            parts = 0.0
+            for side in ("bm25", "vector"):
+                want = rrf_row[side]
+                got = hit[side]
+                if (want is None) != (got is None):
+                    fail(f"live re-rank row {doc} {side} term is wrong")
+                if want is not None:
+                    if got["rank"] != want["rank"] or abs(got["term"] - want["term"]) > 1e-6:
+                        fail(f"live re-rank row {doc} {side} term is wrong")
+                    parts += got["term"]
+            if abs(parts - hit["rrf_score"]) > 2e-6:
+                fail(f"live re-rank row {doc} terms do not sum to rrf_score")
+        if live["final"] != [hit["doc"] for hit in live_rerank[:FINAL_K]]:
+            fail("the live final ids are not the first 10 re-ranked ids")
+
+        # k=3 cuts final only; a missing, empty or badly encoded q is rejected.
+        status, body = http_get(port, "/api/search?k=3&q=" + urllib.parse.quote(live_text))
+        small_live = json.loads(body)
+        if (status != 200 or small_live["params"]["k"] != 3 or
+                small_live["final"] != live["final"][:3] or
+                small_live["rrf"]["hits"] != live["rrf"]["hits"] or
+                small_live["rerank"]["hits"] != live["rerank"]["hits"]):
+            fail("api/search with k=3 did not keep the lists and cut final to 3")
+        for path in ("/api/search", "/api/search?q=", "/api/search?q=%20%20",
+                     "/api/search?q=%ZZ", "/api/search?q=abc&k=0", "/api/search?q=abc&k=101"):
+            code, payload = http_error_status(port, path)
+            if code != 400 or b'"error"' not in payload:
+                fail(f"{path} answered {code}, expected 400 with an error message")
+        print("server: live typed query matched BM25, RRF, re-rank, exact top-10 and "
+              "the fresh tool rows; bad live requests answered 400")
     finally:
         server.send_signal(signal.SIGTERM)
         try:

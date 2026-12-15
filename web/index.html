@@ -60,6 +60,7 @@
     border-right: 1px solid var(--line);
     padding: 14px;
     background: #0f141b;
+    min-width: 0;
   }
   aside input {
     width: 100%;
@@ -71,7 +72,24 @@
     font: inherit;
     margin-bottom: 10px;
   }
-  #queries { list-style: none; margin: 0; padding: 0; max-height: calc(100vh - 220px); overflow: auto; }
+  #live-form { display: flex; gap: 6px; margin-bottom: 6px; }
+  #live-form input { margin-bottom: 0; flex: 1; min-width: 0; }
+  #live-form button {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: inherit;
+    cursor: pointer;
+  }
+  #live-form button:hover:not(:disabled) { border-color: var(--accent); }
+  #live-form button:disabled, #live-form input:disabled { opacity: 0.5; cursor: default; }
+  #live-status { margin-bottom: 10px; min-height: 2.6em; }
+  #live-status.error { color: var(--rerank); }
+  #live-status.busy { color: var(--accent); }
+  .note { color: var(--muted); font-size: 12.5px; margin: 0 0 8px; }
+  #queries { list-style: none; margin: 0; padding: 0; width: 100%; max-height: calc(100vh - 310px); overflow: auto; }
   #queries li {
     padding: 8px 9px;
     border-radius: 7px;
@@ -175,7 +193,12 @@
 </header>
 <main>
   <aside>
-    <input id="filter" type="search" placeholder="Filter queries" autocomplete="off">
+    <form id="live-form" autocomplete="off">
+      <input id="live-input" type="search" placeholder="Search a new query (live)" maxlength="400" aria-label="Search a new query live">
+      <button id="live-button" type="submit">Search</button>
+    </form>
+    <div id="live-status" class="sub">Live search embeds your text and runs ivfpq_topk on it.</div>
+    <input id="filter" type="search" placeholder="Filter saved queries" autocomplete="off">
     <ol id="queries"></ol>
   </aside>
   <section>
@@ -204,7 +227,8 @@
 <script>
 "use strict";
 
-const state = { queries: [], trace: null, selected: null, bench: null, stats: null, rrfByDoc: null };
+const state = { queries: [], trace: null, selected: null, bench: null, stats: null, rrfByDoc: null, live: false, liveError: "" };
+const LIVE_IDLE = "Live search embeds your text and runs ivfpq_topk on it (about 1\u20132 s).";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -219,8 +243,31 @@ function fixed(value, digits) {
 
 async function getJson(url) {
   const reply = await fetch(url, { cache: "no-store" });
-  if (!reply.ok) throw new Error(url + " -> " + reply.status);
+  if (!reply.ok) {
+    let detail = "";
+    try {
+      const body = await reply.json();
+      if (body && body.error) detail = body.error;
+    } catch (error) {
+      detail = "";
+    }
+    throw new Error(detail || (url + " -> " + reply.status));
+  }
   return reply.json();
+}
+
+function setLiveStatus(message, kind) {
+  const box = document.getElementById("live-status");
+  box.textContent = message;
+  box.className = "sub" + (kind ? " " + kind : "");
+}
+
+function resetLiveStatus() {
+  if (state.live) {
+    setLiveStatus(LIVE_IDLE, "");
+  } else {
+    setLiveStatus("Live search is off: " + (state.liveError || "no helper"), "error");
+  }
 }
 
 function renderStats(stats) {
@@ -232,7 +279,8 @@ function renderStats(stats) {
     stats.avg_tokens.toFixed(1) + " tokens/doc · " +
     "dim " + stats.dim + " · IVF-PQ nlist " + stats.nlist + ", m " + stats.m +
     ", kpq " + stats.kpq + ", nprobe " + stats.nprobe + " · index " + mb + " MB · " +
-    "engine " + stats.engine_commit.slice(0, 7) + " · " + stats.threads + " server threads";
+    "engine " + stats.engine_commit.slice(0, 7) + " · " + stats.threads + " server threads · " +
+    (stats.live ? "live search on" : "live search off");
 }
 
 function renderMetrics() {
@@ -302,14 +350,25 @@ async function selectQuery(id) {
   renderQueryHead();
   renderColumns();
   renderDetail();
+  resetLiveStatus();
 }
 
 function renderQueryHead() {
   const trace = state.trace;
   const head = document.getElementById("query-head");
   head.replaceChildren();
-  head.append(el("h2", null, trace.query.title));
-  head.append(el("p", null, trace.query.text));
+  if (trace.query.live) {
+    const exact = trace.final.filter((id) => trace.ground_truth.includes(id)).length;
+    head.append(el("h2", null, trace.query.text));
+    head.append(el("div", "note",
+      "Live query: BM25 on this text, a fresh ivfpq_topk run (queries " + trace.engine.queries +
+      ", rows " + trace.engine.rows + ", tool " + fixed(trace.engine.total_ms, 2) + " ms) and the exact top-" +
+      trace.ground_truth.length + " over " + trace.corpus.docs.toLocaleString() + " documents. The final top-" +
+      trace.params.k + " holds " + exact + " of the " + trace.ground_truth.length + " exact vector ids."));
+  } else {
+    head.append(el("h2", null, trace.query.title));
+    head.append(el("p", null, trace.query.text));
+  }
   const chips = el("div", "chips");
   for (const term of trace.query.terms) chips.append(el("span", "chip", term));
   head.append(chips);
@@ -449,12 +508,60 @@ function renderDetail() {
   box.append(grid);
 }
 
+async function runLive(text) {
+  const input = document.getElementById("live-input");
+  const button = document.getElementById("live-button");
+  const query = text.trim();
+  if (!query) {
+    setLiveStatus("Type a query to search live.", "error");
+    return;
+  }
+  if (!state.live) {
+    setLiveStatus("Live search is off: " + (state.liveError || "no helper"), "error");
+    return;
+  }
+  input.disabled = true;
+  button.disabled = true;
+  setLiveStatus("Searching live: embedding the text, running ivfpq_topk, BM25, RRF and exact re-rank\u2026", "busy");
+  const started = performance.now();
+  try {
+    const trace = await getJson("/api/search?q=" + encodeURIComponent(query));
+    state.trace = trace;
+    state.selected = null;
+    state.rrfByDoc = new Map(trace.rrf.hits.map((hit) => [hit.doc, hit]));
+    for (const item of document.querySelectorAll("#queries li")) item.classList.remove("active");
+    renderQueryHead();
+    renderColumns();
+    renderDetail();
+    const ms = Math.round(performance.now() - started);
+    const exact = trace.final.filter((id) => trace.ground_truth.includes(id)).length;
+    setLiveStatus("Live query done in " + ms + " ms of wall time. The final top-" + trace.params.k +
+      " holds " + exact + " of the " + trace.ground_truth.length + " exact vector top-" +
+      trace.ground_truth.length + " ids.", "");
+  } catch (error) {
+    setLiveStatus("Live search failed: " + error.message, "error");
+  } finally {
+    input.disabled = false;
+    button.disabled = false;
+  }
+}
+
 document.getElementById("filter").addEventListener("input", renderQueryList);
+document.getElementById("live-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  runLive(document.getElementById("live-input").value);
+});
 
 (async function boot() {
   try {
     const [queries, stats] = await Promise.all([getJson("/api/queries"), getJson("/api/stats")]);
     state.queries = queries;
+    state.live = Boolean(stats.live);
+    state.liveError = stats.live_error || "";
+    if (!state.live) {
+      document.getElementById("live-input").disabled = true;
+      document.getElementById("live-button").disabled = true;
+    }
     renderStats(stats);
     renderQueryList();
     try {

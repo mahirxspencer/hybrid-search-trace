@@ -107,7 +107,8 @@ serve: all $(DATA)/vector_top100.tsv $(DATA)/groundtruth.tsv
 	$(BUILD)/hybridd --docs $(DATA)/docs.tsv --queries $(DATA)/queries.tsv \
 	  --embeddings $(DATA)/embeddings.npy --query-embeddings $(DATA)/query_embeddings.npy \
 	  --vector-topk $(DATA)/vector_top100.tsv --groundtruth $(DATA)/groundtruth.tsv \
-	  --traces traces --port 8080 --threads 4
+	  --traces traces --live-script scripts/live_vector.py \
+	  --live-model $(DATA)/model --live-python $(PYTHON) --port 8080 --threads 4
 
 load: all $(DATA)/vector_top100.tsv $(DATA)/groundtruth.tsv
 	$(PYTHON) scripts/loadtest.py --server $(BUILD)/hybridd --data $(DATA) \

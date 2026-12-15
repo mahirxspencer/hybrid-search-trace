@@ -87,6 +87,7 @@ def main(argv) -> int:
          "--vector-topk", os.path.join(args.data, "vector_top100.tsv"),
          "--groundtruth", os.path.join(args.data, "groundtruth.tsv"),
          "--traces", os.path.join(ROOT, "traces"),
+         "--no-live",
          "--port", "0", "--threads", str(args.threads)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     port = None

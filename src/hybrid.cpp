@@ -590,13 +590,96 @@ bool HybridIndex::search(uint32_t query_id, const Config& config, Worker* worker
   const size_t vector_count = std::min<size_t>(config.depth, tool_rows.size());
   result.vector.assign(tool_rows.begin(),
                        tool_rows.begin() + static_cast<std::ptrdiff_t>(vector_count));
+  fuse_and_rerank(&result, &query_vectors_[static_cast<size_t>(query_id) * dim_],
+                  ground_truth_[query_id], config);
+  *out = std::move(result);
+  return true;
+}
 
+bool HybridIndex::search_live(const LiveQuery& live, const Config& config, Worker* worker,
+                              Result* out, char* err, size_t err_cap) const {
+  if (config.depth == 0 || config.depth > tool_k_) {
+    set_error(err, err_cap, "depth %u is not in 1..%u (the engine tool's top-k)", config.depth,
+              tool_k_);
+    return false;
+  }
+  if (live.embedding.size() != dim_) {
+    set_error(err, err_cap, "live embedding has %zu values, expected %u", live.embedding.size(),
+              dim_);
+    return false;
+  }
+  if (live.vector.topk_k != tool_k_ || live.vector.rows != live.vector.hits.size()) {
+    set_error(err, err_cap, "the live tool rows do not match this index");
+    return false;
+  }
+  for (const VectorHit& hit : live.vector.hits) {
+    if (hit.doc >= documents_.size()) {
+      set_error(err, err_cap, "live tool id %u is outside the corpus", hit.doc);
+      return false;
+    }
+  }
+  Result result;
+  tokenize(live.text, &result.query_terms);
+  bm25_.search(result.query_terms, config.depth, config.bm25, &worker->scratch, &result.bm25);
+  const size_t vector_count = std::min<size_t>(config.depth, live.vector.hits.size());
+  result.vector.assign(live.vector.hits.begin(),
+                       live.vector.hits.begin() + static_cast<std::ptrdiff_t>(vector_count));
+  fuse_and_rerank(&result, live.embedding.data(), live.ground_truth, config);
+  *out = std::move(result);
+  return true;
+}
+
+bool HybridIndex::exact_topk_live(const std::vector<float>& embedding, uint32_t k,
+                                  std::vector<uint32_t>* out, char* err,
+                                  size_t err_cap) const {
+  if (embedding.size() != dim_) {
+    set_error(err, err_cap, "embedding has %zu values, expected %u", embedding.size(), dim_);
+    return false;
+  }
+  if (k == 0 || k > documents_.size()) {
+    set_error(err, err_cap, "k %u is not in 1..%zu", k, documents_.size());
+    return false;
+  }
+  // Sorted (distance, doc) pairs of at most k entries: a document that loses
+  // to the k-th entry costs one comparison, and ties keep the smaller id.
+  std::vector<std::pair<float, uint32_t>> best;
+  best.reserve(k + 1);
+  for (uint32_t doc = 0; doc < documents_.size(); ++doc) {
+    const float distance = exact_distance(doc, embedding.data());
+    if (best.size() == k) {
+      const std::pair<float, uint32_t>& last = best.back();
+      if (distance > last.first || (distance == last.first && doc > last.second)) {
+        continue;
+      }
+    }
+    size_t at = 0;
+    while (at < best.size() && (best[at].first < distance ||
+                                (best[at].first == distance && best[at].second < doc))) {
+      ++at;
+    }
+    best.insert(best.begin() + static_cast<std::ptrdiff_t>(at), {distance, doc});
+    if (best.size() > k) {
+      best.pop_back();
+    }
+  }
+  out->clear();
+  out->reserve(best.size());
+  for (const auto& entry : best) {
+    out->push_back(entry.second);
+  }
+  return true;
+}
+
+void HybridIndex::fuse_and_rerank(Result* result, const float* query,
+                                  const std::vector<uint32_t>& truth,
+                                  const Config& config) const {
+  Result& res = *result;
   // RRF over the two lists. A document in both lists gets both terms; the
   // map only collects, the sort below is a strict total order on (score, doc).
   std::unordered_map<uint32_t, size_t> position;
-  position.reserve(result.bm25.size() + result.vector.size());
+  position.reserve(res.bm25.size() + res.vector.size());
   std::vector<FusedHit> fused;
-  fused.reserve(result.bm25.size() + result.vector.size());
+  fused.reserve(res.bm25.size() + res.vector.size());
   const auto entry = [&](uint32_t doc) -> FusedHit& {
     const auto found = position.find(doc);
     if (found != position.end()) {
@@ -607,17 +690,17 @@ bool HybridIndex::search(uint32_t query_id, const Config& config, Worker* worker
     fused.back().doc = doc;
     return fused.back();
   };
-  for (size_t i = 0; i < result.bm25.size(); ++i) {
-    FusedHit& hit = entry(result.bm25[i].doc);
+  for (size_t i = 0; i < res.bm25.size(); ++i) {
+    FusedHit& hit = entry(res.bm25[i].doc);
     hit.bm25_rank = static_cast<int>(i + 1);
-    hit.bm25_score = result.bm25[i].score;
+    hit.bm25_score = res.bm25[i].score;
     hit.bm25_term = 1.0 / (config.rrf_k + static_cast<double>(i + 1));
     hit.score += hit.bm25_term;
   }
-  for (size_t i = 0; i < result.vector.size(); ++i) {
-    FusedHit& hit = entry(result.vector[i].doc);
+  for (size_t i = 0; i < res.vector.size(); ++i) {
+    FusedHit& hit = entry(res.vector[i].doc);
     hit.vector_rank = static_cast<int>(i + 1);
-    hit.adc = result.vector[i].adc;
+    hit.adc = res.vector[i].adc;
     hit.vector_term = 1.0 / (config.rrf_k + static_cast<double>(i + 1));
     hit.score += hit.vector_term;
   }
@@ -631,8 +714,6 @@ bool HybridIndex::search(uint32_t query_id, const Config& config, Worker* worker
   // Exact distances for every fused document. For a vector candidate the
   // value agrees with the tool's exact_dist column; the trace's fused rows
   // carry this recomputation, and `make check` pins it to numpy.
-  const float* query = &query_vectors_[static_cast<size_t>(query_id) * dim_];
-  const std::vector<uint32_t>& truth = ground_truth_[query_id];
   for (FusedHit& hit : fused) {
     hit.exact = exact_distance(hit.doc, query);
     for (size_t i = 0; i < truth.size(); ++i) {
@@ -644,24 +725,57 @@ bool HybridIndex::search(uint32_t query_id, const Config& config, Worker* worker
   }
 
   // Exact re-rank of the fused list: (exact distance asc, doc asc).
-  result.reranked.resize(fused.size());
-  std::iota(result.reranked.begin(), result.reranked.end(), 0u);
-  std::sort(result.reranked.begin(), result.reranked.end(),
-            [&fused](uint32_t a, uint32_t b) {
-              if (fused[a].exact != fused[b].exact) {
-                return fused[a].exact < fused[b].exact;
-              }
-              return fused[a].doc < fused[b].doc;
-            });
-  result.fused = std::move(fused);
-  *out = std::move(result);
-  return true;
+  std::vector<uint32_t> reranked(fused.size());
+  std::iota(reranked.begin(), reranked.end(), 0u);
+  std::sort(reranked.begin(), reranked.end(), [&fused](uint32_t a, uint32_t b) {
+    if (fused[a].exact != fused[b].exact) {
+      return fused[a].exact < fused[b].exact;
+    }
+    return fused[a].doc < fused[b].doc;
+  });
+  res.fused = std::move(fused);
+  res.reranked = std::move(reranked);
 }
 
 std::string HybridIndex::trace_json(uint32_t query_id, const Config& config,
                                     const Result& result) const {
-  const Query& query = queries_[query_id];
-  const float* query_vector = &query_vectors_[static_cast<size_t>(query_id) * dim_];
+  TraceView view;
+  view.live = false;
+  view.query = &queries_[query_id];
+  view.query_vector = &query_vectors_[static_cast<size_t>(query_id) * dim_];
+  view.ground_truth = &ground_truth_[query_id];
+  view.topk_k = tool_k_;
+  view.nprobe = nprobe_;
+  view.rows = tool_rows_;
+  view.queries = queries_.size();
+  view.min_rows = min_rows_;
+  view.short_queries = short_queries_;
+  view.scanned = scanned_vectors_;
+  view.total_ms = total_ms_;
+  return trace_body(view, config, result);
+}
+
+std::string HybridIndex::trace_json_live(const LiveQuery& live, const Config& config,
+                                         const Result& result) const {
+  TraceView view;
+  view.live = true;
+  view.text = &live.text;
+  view.query_vector = live.embedding.data();
+  view.ground_truth = &live.ground_truth;
+  view.topk_k = live.vector.topk_k;
+  view.nprobe = live.vector.nprobe;
+  view.rows = live.vector.rows;
+  view.queries = 1;
+  view.min_rows = live.vector.min_rows_per_query;
+  view.short_queries = live.vector.short_queries;
+  view.scanned = live.vector.scanned_vectors;
+  view.total_ms = live.vector.total_ms;
+  return trace_body(view, config, result);
+}
+
+std::string HybridIndex::trace_body(const TraceView& view, const Config& config,
+                                    const Result& result) const {
+  const float* query_vector = view.query_vector;
   Json json;
   json.begin_object();
   json.key("format");
@@ -670,11 +784,19 @@ std::string HybridIndex::trace_json(uint32_t query_id, const Config& config,
   json.key("query");
   json.begin_object();
   json.key("id");
-  json.u64(query.id);
+  if (view.live) {
+    json.null();
+  } else {
+    json.u64(view.query->id);
+  }
+  if (view.live) {
+    json.key("live");
+    json.boolean(true);
+  }
   json.key("title");
-  json.str(query.title);
+  json.str(view.live ? "Live query" : view.query->title);
   json.key("text");
-  json.str(query.text);
+  json.str(view.live ? *view.text : view.query->text);
   json.key("terms");
   json.begin_array();
   for (const std::string& term : result.query_terms) {
@@ -734,26 +856,26 @@ std::string HybridIndex::trace_json(uint32_t query_id, const Config& config,
   json.key("index_bytes");
   json.u64(index_bytes_);
   json.key("topk_k");
-  json.u64(tool_k_);
+  json.u64(view.topk_k);
   json.key("nprobe");
-  json.u64(nprobe_);
+  json.u64(view.nprobe);
   json.key("rows");
-  json.u64(tool_rows_);
+  json.u64(view.rows);
   json.key("queries");
-  json.u64(queries_.size());
+  json.u64(view.queries);
   json.key("min_rows_per_query");
-  json.u64(min_rows_);
+  json.u64(view.min_rows);
   json.key("short_queries");
-  json.u64(short_queries_);
+  json.u64(view.short_queries);
   json.key("scanned_vectors");
-  json.u64(scanned_vectors_);
+  json.u64(view.scanned);
   json.key("total_ms");
-  json.num(total_ms_);
+  json.num(view.total_ms);
   json.end_object();
 
   json.key("ground_truth");
   json.begin_array();
-  for (uint32_t doc : ground_truth_[query_id]) {
+  for (uint32_t doc : *view.ground_truth) {
     json.u64(doc);
   }
   json.end_array();

@@ -6,13 +6,22 @@
 //   GET /api/stats            corpus, engine tool, index and pool counters
 //   GET /bench.json           the measured numbers, if `make bench` ran
 //   GET /traces/<file>.json   a trace file written by `make bench`, if present
+//   GET /api/search?q=TEXT    live trace for a typed query: embed the text,
+//                             run ivfpq_topk on it, BM25 + RRF + re-rank
 //   GET /healthz              "ok"
 //
-// A trace is computed per request through the same `HybridIndex::search` and
-// `trace_json` the benchmark uses: BM25, the saved vector list from
-// `ivfpq_topk`, RRF, exact re-rank over the saved embeddings, JSON. The load
-// test measures that path; the vector list itself is the engine tool's
-// output, run once by `make vector`.
+// A saved-query trace is computed per request through the same
+// `HybridIndex::search` and `trace_json` the benchmark uses: BM25, the saved
+// vector list from `ivfpq_topk`, RRF, exact re-rank over the saved embeddings,
+// JSON. The load test measures that path; the vector list itself is the
+// engine tool's output, run once by `make vector`.
+//
+// A live query uses the same pipeline, but its vector list is fresh: one
+// helper process (`scripts/live_vector.py`, started with the server and
+// shared under a mutex) embeds the text with the same ONNX MiniLM model,
+// runs `ivfpq_topk` on the packed index and returns the tool's table plus the
+// embedding. The server then scans all embeddings for the live query's exact
+// top-10, and runs BM25 on the text, RRF and the exact re-rank.
 //
 // Concurrency is a fixed pool: `--threads` workers, each with its own BM25
 // score array. Accepted connections wait in one queue; a worker serves a
@@ -20,12 +29,14 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <ctime>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <condition_variable>
@@ -35,6 +46,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "hybrid.h"
@@ -68,6 +80,10 @@ struct Args {
   std::string web = "web/index.html";
   std::string bench = "bench/bench.json";
   std::string traces = "traces";
+  std::string live_script = "scripts/live_vector.py";
+  std::string live_model = "data/model";
+  std::string live_python = "python3";
+  bool no_live = false;
   uint32_t port = 8080;
   uint32_t threads = 4;
   uint32_t k = 10;
@@ -80,10 +96,14 @@ void print_usage(const char* program) {
       "usage: %s [--docs FILE] [--queries FILE] [--embeddings FILE]\n"
       "          [--query-embeddings FILE] [--vector-topk FILE] [--groundtruth FILE]\n"
       "          [--web FILE] [--bench FILE] [--traces DIR]\n"
+      "          [--live-script FILE] [--live-model DIR] [--live-python CMD] [--no-live]\n"
       "          [--port 8080] [--threads 4] [--k 10] [--depth 100]\n"
       "\n"
-      "Serves the viewer at / and a live trace at /api/trace?id=N. --port 0\n"
-      "binds an ephemeral port and prints the one it got.\n",
+      "Serves the viewer at /, a trace for a saved query at /api/trace?id=N and\n"
+      "a live trace for a typed query at /api/search?q=TEXT. --port 0 binds an\n"
+      "ephemeral port and prints the one it got. --no-live turns the typed-query\n"
+      "helper off; without it the server starts --live-script with --live-python\n"
+      "and reports live.enabled=0 if the helper cannot start.\n",
       program);
 }
 
@@ -143,6 +163,17 @@ bool parse_args(int argc, char** argv, Args* out, char* err, size_t err_cap) {
     } else if (std::strcmp(arg, "--traces") == 0) {
       if (!take()) return false;
       out->traces = value;
+    } else if (std::strcmp(arg, "--live-script") == 0) {
+      if (!take()) return false;
+      out->live_script = value;
+    } else if (std::strcmp(arg, "--live-model") == 0) {
+      if (!take()) return false;
+      out->live_model = value;
+    } else if (std::strcmp(arg, "--live-python") == 0) {
+      if (!take()) return false;
+      out->live_python = value;
+    } else if (std::strcmp(arg, "--no-live") == 0) {
+      out->no_live = true;
     } else if (std::strcmp(arg, "--port") == 0) {
       if (!take() || !parse_u32(value, &out->port) || out->port > 65535) {
         std::snprintf(err, err_cap, "--port must be in 0..65535");
@@ -192,6 +223,517 @@ bool read_text(const std::string& path, std::string* out) {
   return true;
 }
 
+// --- live typed queries -----------------------------------------------------
+
+constexpr uint32_t kLiveTruthK = 10;
+constexpr size_t kMaxLiveQueryBytes = 400;
+
+// One helper child process, started with the server and shared by the worker
+// threads under `mutex`. Protocol (one query text per line on stdin):
+//   stdout: ready=1 once (or ready=0 <reason>), then per text
+//             ok=1 / embedding=<dim floats> / <tool key block and TSV> / .
+//           or ok=0 / error=<message> / .
+struct LiveClient {
+  std::mutex mutex;
+  pid_t pid = -1;
+  int to_child = -1;
+  std::FILE* from_child = nullptr;
+  bool enabled = false;
+  std::string error;
+};
+
+std::string one_line(const std::string& text) {
+  std::string out = text;
+  for (char& c : out) {
+    if (c == '\n' || c == '\r' || c == '\t') {
+      c = ' ';
+    }
+  }
+  return out;
+}
+
+std::string error_json(const std::string& message) {
+  Json json;
+  json.begin_object();
+  json.key("error");
+  json.str(message);
+  json.end_object();
+  return json.text();
+}
+
+bool parse_uint_string(const std::string& text, uint64_t* out) noexcept {
+  if (text.empty() || text[0] == '-') {
+    return false;
+  }
+  char* end = nullptr;
+  const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
+  if (end == text.c_str() || *end != '\0') {
+    return false;
+  }
+  *out = static_cast<uint64_t>(value);
+  return true;
+}
+
+bool parse_real_string(const std::string& text, double* out) noexcept {
+  if (text.empty()) {
+    return false;
+  }
+  char* end = nullptr;
+  const double value = std::strtod(text.c_str(), &end);
+  if (end == text.c_str() || *end != '\0' || !std::isfinite(value)) {
+    return false;
+  }
+  *out = value;
+  return true;
+}
+
+bool write_all_fd(int fd, const char* data, size_t size) {
+  size_t sent = 0;
+  while (sent < size) {
+    const ssize_t n = ::write(fd, data + sent, size - sent);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (n == 0) {
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+}
+
+// Closes the helper's stdin, which ends its loop; if it is still alive after
+// two seconds, sends SIGTERM, then reaps it.
+void stop_live(LiveClient* live) {
+  if (live->to_child >= 0) {
+    ::close(live->to_child);
+    live->to_child = -1;
+  }
+  if (live->pid > 0) {
+    int status = 0;
+    bool reaped = false;
+    for (int attempt = 0; attempt < 100; ++attempt) {
+      const pid_t got = ::waitpid(live->pid, &status, WNOHANG);
+      if (got == live->pid || (got < 0 && errno != EINTR)) {
+        reaped = true;
+        break;
+      }
+      ::usleep(20000);
+    }
+    if (!reaped) {
+      ::kill(live->pid, SIGTERM);
+      while (::waitpid(live->pid, &status, 0) < 0 && errno == EINTR) {
+      }
+    }
+  }
+  live->pid = -1;
+  if (live->from_child != nullptr) {
+    std::fclose(live->from_child);
+    live->from_child = nullptr;
+  }
+  live->enabled = false;
+}
+
+// Forks and execs the helper with the index paths recorded in the tool table,
+// then waits for its one readiness line. Any failure leaves live->error set
+// and live->enabled false; the server still serves saved queries.
+void start_live(LiveClient* live, const Args& args, const HybridIndex& index) {
+  const std::string& index_path = index.tool_value("index.path");
+  const std::string& vectors_path = index.tool_value("vectors.path");
+  if (index_path.empty() || vectors_path.empty()) {
+    live->error = "the saved tool table has no index.path or vectors.path";
+    return;
+  }
+  std::vector<std::string> argv_text = {
+      args.live_python, args.live_script, "--serve",
+      "--tool", index.tool_path(),
+      "--engine-repo", index.engine_repo(),
+      "--index", index_path,
+      "--vectors", vectors_path,
+      "--model-dir", args.live_model,
+      "--k", std::to_string(index.tool_k()),
+      "--nprobe", std::to_string(index.nprobe()),
+  };
+  std::vector<char*> argv;
+  argv.reserve(argv_text.size() + 1);
+  for (std::string& text : argv_text) {
+    argv.push_back(text.data());
+  }
+  argv.push_back(nullptr);
+
+  int input[2] = {-1, -1};
+  int output[2] = {-1, -1};
+  if (::pipe(input) != 0 || ::pipe(output) != 0) {
+    live->error = std::string("cannot create pipes: ") + std::strerror(errno);
+    if (input[0] >= 0) {
+      ::close(input[0]);
+      ::close(input[1]);
+    }
+    return;
+  }
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    live->error = std::string("cannot fork: ") + std::strerror(errno);
+    ::close(input[0]);
+    ::close(input[1]);
+    ::close(output[0]);
+    ::close(output[1]);
+    return;
+  }
+  if (pid == 0) {
+    ::dup2(input[0], STDIN_FILENO);
+    ::dup2(output[1], STDOUT_FILENO);
+    ::close(input[0]);
+    ::close(input[1]);
+    ::close(output[0]);
+    ::close(output[1]);
+    ::execvp(argv[0], argv.data());
+    std::fprintf(stderr, "live helper exec failed for %s: %s\n", argv[0], std::strerror(errno));
+    ::_exit(127);
+  }
+  ::close(input[0]);
+  ::close(output[1]);
+  live->pid = pid;
+  live->to_child = input[1];
+  live->from_child = ::fdopen(output[0], "r");
+  if (live->from_child == nullptr) {
+    ::close(output[0]);
+    live->error = "cannot open the helper output";
+    stop_live(live);
+    return;
+  }
+  char* line = nullptr;
+  size_t capacity = 0;
+  const ssize_t length = ::getline(&line, &capacity, live->from_child);
+  std::string first = length > 0 ? std::string(line, static_cast<size_t>(length)) : std::string();
+  std::free(line);
+  while (!first.empty() && (first.back() == '\n' || first.back() == '\r')) {
+    first.pop_back();
+  }
+  if (first == "ready=1") {
+    live->enabled = true;
+    live->error.clear();
+    return;
+  }
+  if (first.compare(0, 8, "ready=0 ") == 0) {
+    live->error = first.substr(8);
+  } else if (first.rfind("ready=0", 0) == 0) {
+    live->error = "the live helper could not start";
+  } else {
+    live->error = "the live helper did not start (check --live-python and --live-script)";
+  }
+  stop_live(live);
+}
+
+// Sends one text to the helper and reads its reply up to the "." line. The
+// caller's text is already normalised (one line, no control characters).
+bool live_request(LiveClient* live, const std::string& text, std::string* payload,
+                  std::string* error) {
+  std::lock_guard<std::mutex> lock(live->mutex);
+  if (!live->enabled) {
+    *error = live->error.empty() ? "live search is off" : live->error;
+    return false;
+  }
+  const std::string line = text + "\n";
+  if (!write_all_fd(live->to_child, line.data(), line.size())) {
+    live->enabled = false;
+    live->error = "the live helper closed its input";
+    *error = live->error;
+    return false;
+  }
+  std::string reply;
+  char* buffer = nullptr;
+  size_t capacity = 0;
+  ssize_t length = 0;
+  bool saw_end = false;
+  while ((length = ::getline(&buffer, &capacity, live->from_child)) != -1) {
+    std::string row(buffer, static_cast<size_t>(length));
+    while (!row.empty() && (row.back() == '\n' || row.back() == '\r')) {
+      row.pop_back();
+    }
+    if (row == ".") {
+      saw_end = true;
+      break;
+    }
+    reply += row;
+    reply += '\n';
+  }
+  std::free(buffer);
+  if (!saw_end) {
+    live->enabled = false;
+    live->error = "the live helper exited";
+    *error = live->error;
+    return false;
+  }
+  const size_t first_end = reply.find('\n');
+  const std::string head = first_end == std::string::npos ? reply : reply.substr(0, first_end);
+  if (head == "ok=1") {
+    *payload = first_end == std::string::npos ? std::string() : reply.substr(first_end + 1);
+    return true;
+  }
+  if (head == "ok=0") {
+    std::string message = first_end == std::string::npos ? std::string()
+                                                         : reply.substr(first_end + 1);
+    while (!message.empty() && message.back() == '\n') {
+      message.pop_back();
+    }
+    if (message.compare(0, 6, "error=") == 0) {
+      message = message.substr(6);
+    }
+    *error = message.empty() ? "the live helper failed" : message;
+    return false;
+  }
+  *error = "malformed reply from the live helper";
+  return false;
+}
+
+// Parses one helper reply: the embedding line, the tool's key block and its
+// TSV rows. The reply must describe one run of ivfpq_topk against this index;
+// every key and row is checked before the data reaches the search.
+bool parse_live_table(const std::string& payload, const HybridIndex& index, LiveQuery* live,
+                      std::string* error) {
+  const std::string header = "query\trank\tid\tadc_dist\texact_dist";
+  std::vector<std::string> lines;
+  size_t start = 0;
+  while (start < payload.size()) {
+    size_t end = payload.find('\n', start);
+    if (end == std::string::npos) {
+      end = payload.size();
+    }
+    if (end > start) {
+      lines.push_back(payload.substr(start, end - start));
+    }
+    start = end + 1;
+  }
+  std::unordered_map<std::string, std::string> keys;
+  bool has_embedding = false;
+  size_t at = 0;
+  for (; at < lines.size() && lines[at] != header; ++at) {
+    const size_t equal = lines[at].find('=');
+    if (equal == std::string::npos || equal == 0) {
+      *error = "bad line in the live tool table";
+      return false;
+    }
+    const std::string key = lines[at].substr(0, equal);
+    const std::string value = lines[at].substr(equal + 1);
+    if (key != "embedding") {
+      keys[key] = value;
+      continue;
+    }
+    live->embedding.clear();
+    size_t begin = 0;
+    for (;;) {
+      const size_t comma = value.find(',', begin);
+      const size_t stop = comma == std::string::npos ? value.size() : comma;
+      double number = 0.0;
+      if (!parse_real_string(value.substr(begin, stop - begin), &number)) {
+        *error = "bad embedding in the live helper reply";
+        return false;
+      }
+      live->embedding.push_back(static_cast<float>(number));
+      if (comma == std::string::npos) {
+        break;
+      }
+      begin = comma + 1;
+    }
+    has_embedding = true;
+  }
+  if (at >= lines.size()) {
+    *error = "the live tool table has no column line";
+    return false;
+  }
+  if (!has_embedding) {
+    *error = "the live helper reply has no embedding";
+    return false;
+  }
+  if (live->embedding.size() != index.dim()) {
+    *error = "the live embedding has the wrong dimension";
+    return false;
+  }
+
+  std::string message;
+  const auto require = [&](const char* key, std::string* value) -> bool {
+    const auto it = keys.find(key);
+    if (it == keys.end()) {
+      message = std::string("the live tool table has no key ") + key;
+      return false;
+    }
+    *value = it->second;
+    return true;
+  };
+  const auto require_u64 = [&](const char* key, uint64_t* value) -> bool {
+    std::string text;
+    if (!require(key, &text) || !parse_uint_string(text, value)) {
+      message = std::string("the live tool table has a bad key ") + key;
+      return false;
+    }
+    return true;
+  };
+  std::string tool;
+  uint64_t ntotal = 0, dim = 0, nlist = 0, m = 0, kpq = 0, query_rows = 0;
+  uint64_t topk_k = 0, nprobe = 0, tool_rows = 0, tool_queries = 0, min_rows = 0;
+  uint64_t short_queries = 0, scanned = 0;
+  double total_ms = 0.0;
+  std::string total_text;
+  if (!require("tool", &tool) || tool != "ivfpq_topk") {
+    message = "the live helper did not run ivfpq_topk";
+  } else if (!require_u64("index.ntotal", &ntotal) || ntotal != index.documents().size() ||
+             !require_u64("index.dim", &dim) || dim != index.dim() ||
+             !require_u64("index.nlist", &nlist) || nlist != index.index_nlist() ||
+             !require_u64("index.m", &m) || m != index.index_m() ||
+             !require_u64("index.kpq", &kpq) || kpq != index.index_kpq() ||
+             !require_u64("queries.ntotal", &query_rows) || query_rows != 1) {
+    if (message.empty()) {
+      message = "the live helper ran against a different index";
+    }
+  } else if (!require_u64("topk.k", &topk_k) || topk_k != index.tool_k() ||
+             !require_u64("topk.nprobe", &nprobe) || nprobe != index.nprobe()) {
+    if (message.empty()) {
+      message = "the live tool ran with a different k or nprobe";
+    }
+  } else if (!require_u64("topk.rows", &tool_rows) ||
+             !require_u64("topk.queries", &tool_queries) || tool_queries != 1 ||
+             !require_u64("topk.min_rows_per_query", &min_rows) ||
+             !require_u64("topk.short_queries", &short_queries) ||
+             !require_u64("topk.scanned_vectors", &scanned) ||
+             !require("topk.total_ms", &total_text) ||
+             !parse_real_string(total_text, &total_ms) || total_ms < 0.0) {
+    if (message.empty()) {
+      message = "the live tool table has bad topk keys";
+    }
+  }
+  if (!message.empty()) {
+    *error = message;
+    return false;
+  }
+
+  std::vector<VectorHit> hits;
+  std::vector<char> seen(static_cast<size_t>(index.documents().size()), 0);
+  double last_adc = -1.0;
+  for (size_t row = at + 1; row < lines.size(); ++row) {
+    std::vector<std::string> fields;
+    size_t field_start = 0;
+    for (;;) {
+      const size_t tab = lines[row].find('\t', field_start);
+      if (tab == std::string::npos) {
+        fields.push_back(lines[row].substr(field_start));
+        break;
+      }
+      fields.push_back(lines[row].substr(field_start, tab - field_start));
+      field_start = tab + 1;
+    }
+    uint64_t query = 0, rank = 0, doc = 0;
+    double adc = 0.0, exact = 0.0;
+    if (fields.size() != 5 || !parse_uint_string(fields[0], &query) || query != 0 ||
+        !parse_uint_string(fields[1], &rank) || rank != hits.size() + 1 ||
+        !parse_uint_string(fields[2], &doc) || doc >= index.documents().size() ||
+        !parse_real_string(fields[3], &adc) || !parse_real_string(fields[4], &exact)) {
+      *error = "the live tool table has a bad row";
+      return false;
+    }
+    if (seen[static_cast<size_t>(doc)] != 0) {
+      *error = "the live tool table repeats a document id";
+      return false;
+    }
+    seen[static_cast<size_t>(doc)] = 1;
+    if (!hits.empty() && adc < last_adc) {
+      *error = "the live tool rows are not ordered by ADC distance";
+      return false;
+    }
+    last_adc = adc;
+    hits.push_back(VectorHit{static_cast<uint32_t>(doc), static_cast<uint32_t>(rank),
+                             static_cast<float>(adc), static_cast<float>(exact)});
+  }
+  if (hits.empty()) {
+    *error = "the live tool table has no rows";
+    return false;
+  }
+  if (tool_rows != hits.size() || min_rows != hits.size() ||
+      short_queries != (hits.size() == topk_k ? 0 : 1)) {
+    *error = "the live tool row counts do not match its table";
+    return false;
+  }
+  live->vector.hits = std::move(hits);
+  live->vector.topk_k = static_cast<uint32_t>(topk_k);
+  live->vector.nprobe = static_cast<uint32_t>(nprobe);
+  live->vector.rows = tool_rows;
+  live->vector.min_rows_per_query = static_cast<uint32_t>(min_rows);
+  live->vector.short_queries = short_queries;
+  live->vector.scanned_vectors = scanned;
+  live->vector.total_ms = total_ms;
+  return true;
+}
+
+int hex_digit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+// Percent-decodes a query-string value; '+' is a space. A NUL byte or a bad
+// %XX escape is rejected.
+bool url_decode(const std::string& in, std::string* out) {
+  out->clear();
+  out->reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    const char c = in[i];
+    if (c == '+') {
+      out->push_back(' ');
+    } else if (c == '%') {
+      if (i + 2 >= in.size()) {
+        return false;
+      }
+      const int high = hex_digit(in[i + 1]);
+      const int low = hex_digit(in[i + 2]);
+      if (high < 0 || low < 0) {
+        return false;
+      }
+      const int value = high * 16 + low;
+      if (value == 0) {
+        return false;
+      }
+      out->push_back(static_cast<char>(value));
+      i += 2;
+    } else {
+      out->push_back(c);
+    }
+  }
+  return true;
+}
+
+// One line, no control characters, single spaces, at most kMaxLiveQueryBytes
+// bytes, cut on a UTF-8 boundary.
+void normalize_query(std::string* text) {
+  std::string clean;
+  clean.reserve(text->size());
+  bool pending_space = false;
+  for (unsigned char c : *text) {
+    if (c < 0x20 || c == 0x7f) {
+      c = ' ';
+    }
+    if (c == ' ') {
+      pending_space = !clean.empty();
+      continue;
+    }
+    if (pending_space) {
+      clean.push_back(' ');
+      pending_space = false;
+    }
+    clean.push_back(static_cast<char>(c));
+  }
+  if (clean.size() > kMaxLiveQueryBytes) {
+    clean.resize(kMaxLiveQueryBytes);
+    while (!clean.empty() && (static_cast<unsigned char>(clean.back()) & 0xC0) == 0x80) {
+      clean.pop_back();
+    }
+  }
+  *text = std::move(clean);
+}
+
 struct Server {
   HybridIndex* index = nullptr;
   Config config;
@@ -200,6 +742,7 @@ struct Server {
   std::string bench_path;
   std::string traces_dir;
   std::string queries_json;
+  LiveClient* live = nullptr;
   int listen_fd = -1;
   uint32_t threads = 0;
   std::mutex mutex;
@@ -300,6 +843,19 @@ std::string stats_json(Server& server) {
   json.num(server.config.bm25.k1);
   json.key("bm25_b");
   json.num(server.config.bm25.b);
+  bool live_ready = false;
+  std::string live_error;
+  if (server.live != nullptr) {
+    std::lock_guard<std::mutex> lock(server.live->mutex);
+    live_ready = server.live->enabled;
+    live_error = server.live->error;
+  } else {
+    live_error = "live search is off (--no-live)";
+  }
+  json.key("live");
+  json.boolean(live_ready);
+  json.key("live_error");
+  json.str(live_error);
   json.end_object();
   return json.text();
 }
@@ -403,6 +959,73 @@ void serve_connection(Server& server, HybridIndex::Worker& worker, int fd) {
         reason = "Not Found";
         body = "{\"error\":\"no such trace file\"}";
       }
+    } else if (target == "/api/search") {
+      const std::string q_text = param(query, "q");
+      const std::string k_text = param(query, "k");
+      uint32_t k = server.config.k;
+      std::string text;
+      const bool decoded = url_decode(q_text, &text);
+      if (decoded) {
+        normalize_query(&text);
+      }
+      bool live_ready = false;
+      std::string live_error_text;
+      if (server.live != nullptr) {
+        std::lock_guard<std::mutex> lock(server.live->mutex);
+        live_ready = server.live->enabled;
+        live_error_text = server.live->error;
+      } else {
+        live_error_text = "live search is off (--no-live)";
+      }
+      if (!decoded) {
+        status = 400;
+        reason = "Bad Request";
+        body = error_json("q is not valid URL encoding");
+      } else if (text.empty()) {
+        status = 400;
+        reason = "Bad Request";
+        body = error_json("q is required (type a query to search live)");
+      } else if (!k_text.empty() &&
+                 (!parse_u32(k_text.c_str(), &k) || k == 0 || k > server.config.depth)) {
+        status = 400;
+        reason = "Bad Request";
+        body = error_json("k must be in 1..depth");
+      } else if (!live_ready) {
+        status = 503;
+        reason = "Service Unavailable";
+        body = error_json("live search is not enabled: " +
+                          (live_error_text.empty() ? std::string("the helper is off")
+                                                   : live_error_text));
+      } else {
+        Config config = server.config;
+        config.k = k;
+        LiveQuery live_query;
+        live_query.text = text;
+        std::string payload;
+        std::string live_error_msg;
+        if (!live_request(server.live, text, &payload, &live_error_msg)) {
+          status = 502;
+          reason = "Bad Gateway";
+          body = error_json("live vector search failed: " + live_error_msg);
+        } else if (!parse_live_table(payload, *server.index, &live_query, &live_error_msg)) {
+          status = 502;
+          reason = "Bad Gateway";
+          body = error_json("live vector search failed: " + live_error_msg);
+        } else {
+          char err[kErrorCap] = {};
+          Result result;
+          if (!server.index->exact_topk_live(live_query.embedding, kLiveTruthK,
+                                             &live_query.ground_truth, err, sizeof(err)) ||
+              !server.index->search_live(live_query, config, &worker, &result, err,
+                                         sizeof(err))) {
+            status = 500;
+            reason = "Internal Server Error";
+            body = error_json(err);
+          } else {
+            body = server.index->trace_json_live(live_query, config, result);
+          }
+        }
+      }
     } else if (target == "/api/trace") {
       const std::string id_text = param(query, "id");
       const std::string k_text = param(query, "k");
@@ -502,6 +1125,15 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  // Set before the helper is forked so the child starts with default signals.
+  struct sigaction action {};
+  action.sa_handler = handle_signal;
+  ::sigaction(SIGINT, &action, nullptr);
+  ::sigaction(SIGTERM, &action, nullptr);
+  struct sigaction ignore {};
+  ignore.sa_handler = SIG_IGN;
+  ::sigaction(SIGPIPE, &ignore, nullptr);
+
   Server server;
   server.index = &index;
   server.config.k = args.k;
@@ -521,6 +1153,16 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "error: cannot read %s\n", args.web.c_str());
     return 2;
   }
+
+  // Start the live-query helper before the listening socket exists, so the
+  // child inherits no server descriptors. A failure only turns live search off.
+  LiveClient live;
+  if (args.no_live) {
+    live.error = "live search is off (--no-live)";
+  } else {
+    start_live(&live, args, index);
+  }
+  server.live = &live;
 
   Json queries;
   queries.begin_array();
@@ -566,6 +1208,10 @@ int main(int argc, char** argv) {
   std::printf("corpus.avg_tokens=%.3f\n", index.bm25().avg_len());
   std::printf("engine.commit=%s\n", index.engine_commit().c_str());
   std::printf("engine.nprobe=%u\n", index.nprobe());
+  std::printf("live.enabled=%d\n", live.enabled ? 1 : 0);
+  if (!live.enabled) {
+    std::printf("live.error=%s\n", one_line(live.error).c_str());
+  }
   std::printf("index.dim=%u\n", index.dim());
   std::printf("index.nlist=%llu\n", static_cast<unsigned long long>(index.index_nlist()));
   std::printf("index.m=%llu\n", static_cast<unsigned long long>(index.index_m()));
@@ -578,11 +1224,6 @@ int main(int argc, char** argv) {
   std::printf("server.url=http://127.0.0.1:%u/\n", port);
   std::printf("server.ready=1\n");
   std::fflush(stdout);
-
-  struct sigaction action {};
-  action.sa_handler = handle_signal;
-  ::sigaction(SIGINT, &action, nullptr);
-  ::sigaction(SIGTERM, &action, nullptr);
 
   std::vector<pthread_t> threads(args.threads);
   std::vector<WorkerArg> worker_args(args.threads);
@@ -628,6 +1269,7 @@ int main(int argc, char** argv) {
   for (uint32_t lane = 0; lane < args.threads; ++lane) {
     ::pthread_join(threads[lane], nullptr);
   }
+  stop_live(&live);
   std::printf("server.stopped=1\n");
   return 0;
 }

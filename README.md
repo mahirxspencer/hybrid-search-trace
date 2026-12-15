@@ -5,7 +5,10 @@ One query, two rankings, one fused ranking. BM25 and an IVF-PQ vector list over
 (RRF, k = 60), the fused list is re-ranked by exact distance, and every query
 writes one JSON trace that shows the two input lists, each fused document's RRF
 score and its two terms, the fused order and the re-ranked order. `make serve`
-opens a one-page viewer that reads those traces.
+opens a one-page viewer that reads those traces and has a search box for a
+typed query: the server embeds the text with the same MiniLM model, runs
+`ivfpq_topk` for it, and sends the result through the same BM25, RRF and
+exact re-rank path.
 
 The vector side is the engine [`disk-ivfpq`](../disk-ivfpq) at commit
 `a8dcccab9f219b1bdc49e1bccf6ac5c07474df33` (`a8dccca`), used as a tool
@@ -19,7 +22,7 @@ own binaries. The engine is not forked, copied or modified.
 ```sh
 make data     # fetch, extract, embed, prepare, train, pack, vector top-100
 make bench    # Recall@10 and latency for the three orders; writes traces/
-make serve    # http://127.0.0.1:8080
+make serve    # http://127.0.0.1:8080 (viewer; type a query for live search)
 make load     # 8 clients, p50/p99, server peak RSS
 make check    # 1k-document acceptance; no network, no model, no dump
 ```
@@ -108,6 +111,31 @@ document id. The distance is accumulated sequentially in FP32 from
 tool's own `exact_dist` column to within one float32 ULP. The first 10
 documents of this re-ranked order are the final result.
 
+**Live query** (typed in the viewer) goes through the same four steps. A helper
+process (`scripts/live_vector.py`), started with the server and shared by the
+workers under a mutex, embeds the text with the same ONNX MiniLM pipeline as
+`scripts/embed.py` (WordPiece, mean pooling over the attention mask, L2
+normalise), writes a one-row query vector set with the engine's own writer
+(`gen_data.write_vector_set`), and runs:
+
+```sh
+../disk-ivfpq/build/ivfpq_topk --index data/index.ivfpq \
+  --vectors data/vectors.vset --queries <one-row query.vset> --k 100 --nprobe 8
+```
+
+It returns the tool's `key=value` block, its rows and the 384-float embedding
+to the server. The server checks every key and row (same index, k and nprobe,
+ranks, ascending ADC, no repeated id), computes the exact vector top-10 of the
+whole corpus for that embedding in C++, and runs `search_live`: BM25 on the
+typed text, RRF over the two lists, exact re-rank. The trace has the same
+format, with `query.id` null, `query.live` true and `query.title` "Live
+query"; its `engine` block describes that one tool run (`queries` 1, `rows`
+100, its own `topk.total_ms`, `scanned_vectors`, ...). The embedding is
+deterministic: a live query with the text of saved query 0 reproduces
+`query_embeddings.npy[0]` exactly and gives the same ground truth, BM25 list,
+vector list, fused order, re-ranked order and final ids as
+`traces/q0000.json`.
+
 ## The trace
 
 `make bench` writes `traces/q0000.json` … `traces/q0199.json` and
@@ -116,10 +144,10 @@ documents of this re-ranked order are the final result.
 
 | key | contents |
 |---|---|
-| `query` | id, title, raw text, tokenised terms |
+| `query` | id (`null`, with `live: true`, for a typed live query), title, raw text, tokenised terms |
 | `params` | `k`, `depth`, `nprobe`, `rrf_k`, `bm25_k1`, `bm25_b` |
 | `corpus` | documents, vocabulary, mean indexed tokens |
-| `engine` | engine name, repo, commit, tool, paths, dim, nlist/m/kpq, ntotal, index bytes, the tool's `topk.*` keys and `topk.total_ms` |
+| `engine` | engine name, repo, commit, tool, paths, dim, nlist/m/kpq, ntotal, index bytes, the tool's `topk.*` keys and `topk.total_ms` (on a live trace: that one tool run) |
 | `ground_truth` | the exact vector top-10 ids |
 | `bm25.hits` | rank, doc, title, BM25 score, exact squared distance, term contributions |
 | `vector.hits` | rank, doc, title, ADC squared distance, exact squared distance (the tool's rows) |
@@ -140,6 +168,14 @@ columns (BM25, IVF-PQ, fused RRF, exact re-rank) and, for a selected document,
 the RRF arithmetic, the BM25 term table, the ADC distance versus the exact
 distance, and its position in both orders.
 
+The search box at the top of the sidebar calls `/api/search?q=TEXT` and shows
+the live trace in the same columns, with the wall time and how many exact
+top-10 ids the final list holds. If the helper cannot start (for example
+`data/model` is missing), the server still serves the saved queries, reports
+`live.enabled=0` with the reason, and the page disables the box. `--no-live`
+turns the helper off; the load test uses it so it measures the saved-query
+path only.
+
 ## Measured
 
 All numbers below are from this machine. `make bench` ran 200 queries at depth
@@ -152,17 +188,16 @@ has a mean but no per-query percentiles.
 
 | order | Recall@10 | QPS | p50 ms | p99 ms | mean ms |
 |---|---:|---:|---:|---:|---:|
-| BM25 top-100 | 0.1555 | 2,814 | 0.335 | 1.146 | 0.355 |
+| BM25 top-100 | 0.1555 | 2,712 | 0.349 | 1.142 | 0.369 |
 | IVF-PQ top-100 (`ivfpq_topk`) | 0.5565 | 4,222 | — | — | 0.237 |
-| RRF fused order | 0.3550 | 1,833 | 0.508 | 1.383 | 0.545 |
-| Exact re-rank (final) | 0.8145 | 1,833 | 0.508 | 1.383 | 0.545 |
+| RRF fused order | 0.3550 | 1,796 | 0.519 | 1.503 | 0.557 |
+| Exact re-rank (final) | 0.8145 | 1,796 | 0.519 | 1.503 | 0.557 |
 
 Recall@10 is measured against the exact vector top-10. The index is 17,674,240
 bytes for 230,400,000 bytes of FP32 vectors (13.99x), with 512 lists, 48
 subquantisers, 256 centroids, 150,000 rows, 157,590 terms and 20.0 indexed
-tokens per document. QPS moves between runs on this host: across three runs of
-the same build BM25 measured 1,475 to 2,814 QPS and the full pass 1,833 to
-1,880 QPS.
+tokens per document. QPS moves between runs on this host: across four runs
+BM25 measured 1,475 to 2,814 QPS and the full pass 1,796 to 1,880 QPS.
 
 The three orders tell the story:
 
@@ -185,15 +220,28 @@ threads, picking a random query per request:
 
 | QPS | p50 ms | p99 ms | max ms | peak RSS MB |
 |---:|---:|---:|---:|---:|
-| 856 | 7.700 | 29.033 | 42.789 | 321.31 |
+| 1,024 | 7.050 | 17.433 | 33.951 | 321.34 |
 
 That is the full `/api/trace` path: BM25 over 150,000 documents, RRF, exact
 re-rank over the union (about 200 documents per query), and the roughly 110 KB
 JSON trace (both 100-row lists, the fused order and the re-ranked order). The
 vector list is the saved `ivfpq_topk` output and is not recomputed per request;
 the engine tool's own time is the 47.4 ms in the table above. Peak RSS is the
-server's `VmHWM` and includes the 230 MB embeddings. The p99 is one run and
-moves between runs: an earlier run of the same build measured 18.0 ms.
+server's `VmHWM` and includes the 230 MB embeddings. The run uses `--no-live`.
+The p99 is one run and moves between runs: across runs on this machine it was
+17.4, 18.0 and 29.0 ms.
+
+A live query (`/api/search?q=...`) took 1.1 to 1.8 s of wall time once the
+server was warm, and 4.1 s for the first live query after start. The tool's
+own search loop is 0.3 to 1.0 ms (`engine.total_ms` in the
+trace); most of the wall time is the helper embedding the text (about 16 ms)
+and each `ivfpq_topk` process starting (about 1 s warm: it loads the 17.7 MB
+packed index and the vector set), plus this project's BM25, RRF, exact
+re-rank and exact top-10 scan over 150,000 rows. The helper's own model load
+happens once when the server starts (about 1 s). For example, the typed query
+`who invented the telephone` put Antonio Meucci, Alexander Graham Bell and
+Oriental Telephone Company first, with 7 of the 10 exact vector top-10 ids in
+the final top 10.
 
 The data build, measured steps from the logs and the manifest (no download):
 
@@ -253,6 +301,13 @@ trains a 32-list index, runs `ivfpq_topk` on it, and then:
   trace file, serves the trace file from `/traces/q0000.json`, checks that
   `k=3` keeps both orders and cuts `final` to 3, checks `/`, `/healthz`,
   `/api/queries`, `/api/stats` and 40 concurrent requests;
+- checks `/api/search` through `scripts/live_stub.py`, an offline stand-in
+  for the live helper that replaces only the embedding with a deterministic
+  384-dimension word hash and then runs the real `ivfpq_topk` on the fixture:
+  the live trace's BM25 list, RRF order, both terms, re-rank, exact top-10,
+  engine block and fresh tool rows must match an independent recomputation,
+  `k=3` must cut `final` only, and a missing or empty `q`, a bad `%` escape
+  and `k` out of range must answer 400;
 - runs `ivfpq_topk --k 100 --nprobe 8` again on 3 queries and requires 300
   rows, ascending (ADC, id), exact distances against numpy, and the same rows
   as the saved file.
@@ -264,9 +319,13 @@ claim. The real numbers are in `bench/bench.json` and `bench/load.json`.
 ## Limits
 
 - One host, 150,000 documents, no sharding and no replication.
-- The vector list is precomputed for the fixed 200-query set by `make vector`;
-  the server searches BM25 live and reads that list. A new query needs
-  `ivfpq_topk` to be run for it.
+- Saved queries 0 to 199 use the vector list `make vector` wrote; the server
+  searches BM25 live and reads that list. A typed query uses the live path:
+  the helper embeds it and runs `ivfpq_topk` fresh (about 1 to 2 s per query),
+  one query at a time because there is one helper, and the server scans all
+  150,000 embeddings for that query's exact top-10. Live queries are not saved.
+- Live search needs `data/model` and `data/index.ivfpq`; without them the server
+  starts with `live.enabled=0` and the viewer disables the search box.
 - BM25 is a resident posting-list index; it is not compressed and does not
   evict. The 230 MB embeddings are resident for the exact distances.
 - Recall@10 is measured against the exact vector top-10, so BM25, RRF and the
@@ -280,17 +339,19 @@ claim. The real numbers are in `bench/bench.json` and `bench/load.json`.
 ```
 src/bm25.{h,cpp}        own-code BM25 index, search and term contributions
 src/hybrid.{h,cpp}      load the data and the tool's rows, BM25, RRF, exact re-rank, trace JSON
-src/hybridd.cpp         HTTP server: viewer, /api/trace, /api/queries, /api/stats
+src/hybridd.cpp         HTTP server: viewer, /api/trace, /api/search, /api/queries, /api/stats
 src/hybrid_bench.cpp    Recall@10, latency, traces/ and bench/bench.json
 src/json.h              small JSON writer
 scripts/fetch_corpus.py pinned dump -> docs.tsv, queries.tsv, fetch.json
 scripts/embed.py        MiniLM ONNX -> embeddings.npy
 scripts/prepare.py      .vset files, exact ground truth, manifest
 scripts/vector_topk.py  run ivfpq_topk, validate its output, save vector_top100.tsv
+scripts/live_vector.py  embed one typed query, run ivfpq_topk on it, helper for hybridd
+scripts/live_stub.py    offline embedding stand-in for live search in make check
 scripts/make_small.py   1k-document synthetic fixture for make check
 scripts/check.py        independent recomputation and server check
 scripts/loadtest.py     threaded load test and peak RSS
-web/index.html          one-page viewer, no framework
+web/index.html          one-page viewer with saved-query list and live search box
 data/                   text, model, embeddings, index, tool output (built by make data)
 traces/, bench/         traces and measured JSON (built by make bench/load)
 ```
